@@ -18,6 +18,9 @@ import (
 	"unicode"
 )
 
+// ReservedID names the answer cache in attempts and in "exclude"; no feature or target may use it.
+const ReservedID = "cache"
+
 const (
 	microsPerUSD  = 1e6
 	maxUSDPerDay  = 100.0  // owner ruling: dollar ceilings
@@ -143,6 +146,9 @@ func (f Feature) validate(targets map[string]Target, used map[string]bool) error
 	if !idRE.MatchString(f.ID) {
 		return fmt.Errorf("config: feature id %q is invalid", f.ID)
 	}
+	if f.ID == ReservedID {
+		return fmt.Errorf("config: feature id %q is reserved", f.ID)
+	}
 	if len(f.Targets) == 0 {
 		return errors.New(p + "targets must not be empty")
 	}
@@ -179,6 +185,9 @@ func (t Target) validate(env Env, getenv func(string) string) error {
 	p := fmt.Sprintf("config: target %q: ", t.ID)
 	if !idRE.MatchString(t.ID) {
 		return fmt.Errorf("config: target id %q is invalid", t.ID)
+	}
+	if t.ID == ReservedID {
+		return fmt.Errorf("config: target id %q is reserved", t.ID)
 	}
 	if t.Adapter != "openai" && t.Adapter != "anthropic" {
 		return errors.New(p + "adapter must be openai or anthropic")

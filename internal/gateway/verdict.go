@@ -18,8 +18,12 @@ func (g *Gateway) Verdict(ctx context.Context, attemptID, verdict string) error 
 	}
 	f, fok := g.cfg.Features[at.Feature]
 	_, tok := g.cfg.Targets[at.Target]
+	tok = tok || at.Target == cacheTarget
 	if !found || !fok || !tok {
 		return ErrUnknownAttempt
+	}
+	if err := g.applyCache(ctx, f, at, verdict); err != nil {
+		return ErrStore
 	}
 	if !f.AllowsVerdict(verdict) {
 		return ErrUnknownVerdict

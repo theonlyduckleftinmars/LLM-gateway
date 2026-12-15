@@ -29,6 +29,7 @@ type setup struct {
 	timeoutMS int
 	perMinute int
 	deadStore bool
+	cacheDays int
 }
 
 type env struct {
@@ -68,7 +69,7 @@ func newGateway(t *testing.T, s setup) *env {
 	e.cfg = &config.Config{
 		Targets: map[string]config.Target{"a": mk("a", urlA), "b": mk("b", urlB)},
 		Features: map[string]config.Feature{
-			"explain": {ID: "explain", Targets: []string{"a", "b"}, MaxTokensCap: 200, USDPerDay: 1, Verdicts: []string{"move"}},
+			"explain": {ID: "explain", Targets: []string{"a", "b"}, MaxTokensCap: 200, USDPerDay: 1, Verdicts: []string{"move", "word"}, CacheDays: s.cacheDays},
 		},
 	}
 	adapters := map[string]provider.Adapter{}
