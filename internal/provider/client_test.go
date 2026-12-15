@@ -161,3 +161,10 @@ func TestNewClientHardening(t *testing.T) {
 		t.Fatal("client not hardened")
 	}
 }
+
+func TestNewClientTransportBounds(t *testing.T) {
+	tr, ok := NewClient().Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil || tr.IdleConnTimeout != 90*time.Second || tr.TLSHandshakeTimeout != 5*time.Second {
+		t.Fatalf("transport = %+v", NewClient().Transport)
+	}
+}

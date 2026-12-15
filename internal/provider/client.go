@@ -8,13 +8,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"time"
 )
 
 // NewClient returns a client that never follows redirects and ignores proxy settings.
 // It has no timeout of its own: the caller's context sets the deadline.
 func NewClient() *http.Client {
 	return &http.Client{
-		Transport:     &http.Transport{Proxy: nil},
+		Transport:     &http.Transport{Proxy: nil, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 5 * time.Second},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
