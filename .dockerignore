@@ -1,4 +1,9 @@
 .git
-.env
+.env*
+!.env.example
 docs
+*.md
 cover.out
+.superpowers
+.remember
+.worktrees
