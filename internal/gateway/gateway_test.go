@@ -1,0 +1,454 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"github.com/theonlyduckleftinmars/LLM-gateway/internal/config"
+	"github.com/theonlyduckleftinmars/LLM-gateway/internal/provider"
+	"github.com/theonlyduckleftinmars/LLM-gateway/internal/store"
+	"github.com/theonlyduckleftinmars/LLM-gateway/internal/testutil"
+)
+
+// setup describes one test gateway; handlers a and b serve the two targets.
+type setup struct {
+	a, b      http.HandlerFunc
+	deadline  time.Duration
+	timeoutMS int
+	perMinute int
+	deadStore bool
+}
+
+type env struct {
+	*Gateway
+	st     *store.Store
+	rdb    *redis.Client
+	prefix string
+	cfg    *config.Config
+	reader *sdkmetric.ManualReader
+	spans  *tracetest.InMemoryExporter
+	hitsA  *atomic.Int32
+	hitsB  *atomic.Int32
+}
+
+func newGateway(t *testing.T, s setup) *env {
+	t.Helper()
+	e := &env{hitsA: new(atomic.Int32), hitsB: new(atomic.Int32)}
+	reply := func(w http.ResponseWriter, _ *http.Request) { testutil.ChatReply(w, "Hi.", 10, 3) }
+	count := func(h http.HandlerFunc, n *atomic.Int32) http.HandlerFunc {
+		if h == nil {
+			h = reply
+		}
+		return func(w http.ResponseWriter, r *http.Request) { n.Add(1); h(w, r) }
+	}
+	urlA := testutil.OpenAIServer(t, count(s.a, e.hitsA))
+	urlB := testutil.OpenAIServer(t, count(s.b, e.hitsB))
+	if s.timeoutMS == 0 {
+		s.timeoutMS = 2000
+	}
+	if s.perMinute == 0 {
+		s.perMinute = 100
+	}
+	mk := func(id, url string) config.Target {
+		return config.Target{ID: id, Adapter: "openai", BaseURL: url, Model: "m-" + id,
+			USDPerMTokIn: 100, USDPerMTokOut: 300, USDPerDay: 1, PerMinute: s.perMinute, TimeoutMS: s.timeoutMS}
+	}
+	e.cfg = &config.Config{
+		Targets: map[string]config.Target{"a": mk("a", urlA), "b": mk("b", urlB)},
+		Features: map[string]config.Feature{
+			"explain": {ID: "explain", Targets: []string{"a", "b"}, MaxTokensCap: 200, USDPerDay: 1, Verdicts: []string{"move"}},
+		},
+	}
+	adapters := map[string]provider.Adapter{}
+	for id, tg := range e.cfg.Targets {
+		ad, err := provider.New(tg, provider.NewClient())
+		if err != nil {
+			t.Fatal(err)
+		}
+		adapters[id] = ad
+	}
+	e.rdb, e.prefix = testutil.Redis(t)
+	rc := e.rdb
+	if s.deadStore {
+		rc = redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
+		t.Cleanup(func() { _ = rc.Close() })
+	}
+	e.st = store.New(rc, e.prefix, time.Now)
+	e.reader = sdkmetric.NewManualReader()
+	e.spans = tracetest.NewInMemoryExporter()
+	tel := newTelemetry(t, e.reader, e.spans)
+	if s.deadline == 0 {
+		s.deadline = Deadline
+	}
+	var err error
+	if e.Gateway, err = New(e.cfg, adapters, e.st, tel, s.deadline); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func ask() Ask { return Ask{Feature: "explain", System: "sys", User: "usr", MaxTokens: 100} }
+
+func (e *env) spent(t *testing.T, scope string) int64 {
+	t.Helper()
+	n, err := e.st.Spent(context.Background(), scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func (e *env) estimate() int64 { // ask(): (3+3)/3+1 in, 100 out
+	return e.cfg.Targets["a"].CostMicros(3, 100)
+}
+
+func TestCompleteFirstTargetAnswers(t *testing.T) {
+	e := newGateway(t, setup{})
+	ans, err := e.Complete(context.Background(), ask())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ans.Text != "Hi." || ans.Target != "a" || ans.Provider != "openai" || ans.Cached || ans.Model != "m-a" ||
+		!regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(ans.AttemptID) {
+		t.Fatalf("answer = %+v", ans)
+	}
+	want := e.cfg.Targets["a"].CostMicros(10, 3)
+	if got := e.spent(t, store.TargetScope("a")); got != want {
+		t.Fatalf("target spend %d, want %d", got, want)
+	}
+	if got := e.spent(t, store.FeatureScope("explain")); got != want {
+		t.Fatalf("feature spend %d, want %d", got, want)
+	}
+}
+
+func TestCompleteFailsOver(t *testing.T) {
+	status := func(c int) http.HandlerFunc { return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(c) } }
+	body := func(s string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(s)) }
+	}
+	cases := []struct {
+		name      string
+		h         http.HandlerFunc
+		timeoutMS int
+		cool      time.Duration // minimum PTTL expected, 0 for none
+		estimated bool
+	}{
+		{"500", status(500), 0, 0, false},
+		{"429", status(429), 0, 50 * time.Second, false},
+		{"401", status(401), 0, 9 * time.Minute, false},
+		{"timeout", func(http.ResponseWriter, *http.Request) { time.Sleep(time.Second) }, 200, 0, true},
+		{"malformed", body("{not json"), 0, 0, true},
+		{"oversized", body(strings.Repeat("x", 70<<10)), 0, 0, true},
+		{"redirect", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/elsewhere", http.StatusFound) }, 0, 0, false},
+		{"empty text", func(w http.ResponseWriter, _ *http.Request) { testutil.ChatReply(w, "", 10, 3) }, 0, 0, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newGateway(t, setup{a: c.h, timeoutMS: c.timeoutMS})
+			ans, err := e.Complete(context.Background(), ask())
+			if err != nil || ans.Target != "b" {
+				t.Fatalf("ans=%+v err=%v", ans, err)
+			}
+			cooling, err := e.st.Cooling(context.Background(), "a")
+			if err != nil || cooling != (c.cool > 0) {
+				t.Fatalf("cooling=%v err=%v", cooling, err)
+			}
+			if c.cool > 0 {
+				ttl := e.rdb.PTTL(context.Background(), e.prefix+"cool:a").Val()
+				if ttl < c.cool {
+					t.Fatalf("pttl %v < %v", ttl, c.cool)
+				}
+			}
+			var want int64
+			if c.estimated {
+				want = e.estimate()
+			}
+			if c.name == "empty text" { // usage was reported
+				want = e.cfg.Targets["a"].CostMicros(10, 3)
+			}
+			if got := e.spent(t, store.TargetScope("a")); got != want {
+				t.Fatalf("a spend %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestCompleteTruncatedFailsOver(t *testing.T) {
+	a := func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"cut"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":200}}`))
+	}
+	e := newGateway(t, setup{a: a})
+	ans, err := e.Complete(context.Background(), ask())
+	if err != nil || ans.Target != "b" {
+		t.Fatalf("ans=%+v err=%v", ans, err)
+	}
+	if got, want := e.spent(t, store.TargetScope("a")), e.cfg.Targets["a"].CostMicros(10, 200); got != want {
+		t.Fatalf("spend %d, want %d", got, want)
+	}
+}
+
+func TestCompleteChargesEstimateOnTimeout(t *testing.T) {
+	slow := func(http.ResponseWriter, *http.Request) { time.Sleep(time.Second) }
+	e := newGateway(t, setup{a: slow, timeoutMS: 200})
+	if _, err := e.Complete(context.Background(), ask()); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.spent(t, store.TargetScope("a")); got != e.estimate() {
+		t.Fatalf("spend %d, want %d", got, e.estimate())
+	}
+	if got := e.spent(t, store.FeatureScope("explain")); got < e.estimate() {
+		t.Fatalf("feature spend %d", got)
+	}
+}
+
+func TestCompleteExclude(t *testing.T) {
+	e := newGateway(t, setup{})
+	a := ask()
+	a.Exclude = []string{"a"}
+	ans, err := e.Complete(context.Background(), a)
+	if err != nil || ans.Target != "b" || e.hitsA.Load() != 0 || e.hitsB.Load() != 1 {
+		t.Fatalf("ans=%+v err=%v a=%d b=%d", ans, err, e.hitsA.Load(), e.hitsB.Load())
+	}
+	a.Exclude = []string{"a", "b"}
+	if _, err := e.Complete(context.Background(), a); !errors.Is(err, ErrAllFailed) || e.hitsB.Load() != 1 {
+		t.Fatalf("err=%v hitsB=%d", err, e.hitsB.Load())
+	}
+}
+
+func (e *env) fill(t *testing.T, scope string, micros int64) {
+	t.Helper()
+	if err := e.st.Charge(context.Background(), micros, scope); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCompleteFeatureBudgetSpent(t *testing.T) {
+	e := newGateway(t, setup{})
+	e.fill(t, store.FeatureScope("explain"), e.cfg.Features["explain"].DayCapMicros())
+	if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrBudget) {
+		t.Fatalf("err=%v", err)
+	}
+	if e.hitsA.Load()+e.hitsB.Load() != 0 {
+		t.Fatal("provider called")
+	}
+}
+
+func TestCompleteTargetBudgetSpent(t *testing.T) {
+	e := newGateway(t, setup{})
+	e.fill(t, store.TargetScope("a"), e.cfg.Targets["a"].DayCapMicros())
+	ans, err := e.Complete(context.Background(), ask())
+	if err != nil || ans.Target != "b" || e.hitsA.Load() != 0 {
+		t.Fatalf("ans=%+v err=%v", ans, err)
+	}
+	e.fill(t, store.TargetScope("b"), e.cfg.Targets["b"].DayCapMicros())
+	if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrBudget) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestCompleteRateBucketEmpty(t *testing.T) {
+	e := newGateway(t, setup{perMinute: 1})
+	e.cfg.Features["explain"] = config.Feature{ID: "explain", Targets: []string{"a"}, MaxTokensCap: 200, USDPerDay: 1}
+	if _, err := e.Complete(context.Background(), ask()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrBudget) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestCompleteCoolingTargetSkipped(t *testing.T) {
+	e := newGateway(t, setup{})
+	if err := e.st.Cool(context.Background(), "a", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	ans, err := e.Complete(context.Background(), ask())
+	if err != nil || ans.Target != "b" || e.hitsA.Load() != 0 {
+		t.Fatalf("ans=%+v err=%v", ans, err)
+	}
+	if got := attemptCount(t, e, "a", "skipped_cooldown"); got != 1 {
+		t.Fatalf("skipped_cooldown = %d", got)
+	}
+}
+
+func TestCompleteAllFail(t *testing.T) {
+	h := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(500) }
+	e := newGateway(t, setup{a: h, b: h})
+	if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrAllFailed) {
+		t.Fatalf("err=%v", err)
+	}
+	if got := e.spent(t, store.FeatureScope("explain")); got != 0 {
+		t.Fatalf("HTTP errors charged %d", got)
+	}
+}
+
+func TestCompleteDeadline(t *testing.T) {
+	slow := func(w http.ResponseWriter, _ *http.Request) { time.Sleep(time.Second) }
+	e := newGateway(t, setup{a: slow, b: slow, deadline: 300 * time.Millisecond, timeoutMS: 250})
+	start := time.Now()
+	_, err := e.Complete(context.Background(), ask())
+	if !errors.Is(err, ErrDeadline) || time.Since(start) > 450*time.Millisecond {
+		t.Fatalf("err=%v after %v", err, time.Since(start))
+	}
+	if got := e.spent(t, store.TargetScope("a")); got != e.estimate() {
+		t.Fatalf("timeout charge lost: %d", got)
+	}
+}
+
+func TestCompleteStoreDown(t *testing.T) {
+	e := newGateway(t, setup{deadStore: true})
+	if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrStore) {
+		t.Fatalf("err=%v", err)
+	}
+	if e.hitsA.Load()+e.hitsB.Load() != 0 {
+		t.Fatal("provider called")
+	}
+}
+
+func TestVerdictOnce(t *testing.T) {
+	e := newGateway(t, setup{})
+	ans, err := e.Complete(context.Background(), ask())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Verdict(context.Background(), ans.AttemptID, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Verdict(context.Background(), ans.AttemptID, "ok"); !errors.Is(err, ErrUnknownAttempt) {
+		t.Fatalf("second: %v", err)
+	}
+	m := collect(t, e.reader)["gateway.verdicts"]
+	if got := sumInt(t, m, map[string]string{"verdict": "ok", "feature": "explain", "target": "a"}); got != 1 {
+		t.Fatalf("verdicts = %d", got)
+	}
+}
+
+func TestVerdictUnknownCode(t *testing.T) {
+	e := newGateway(t, setup{})
+	ans, _ := e.Complete(context.Background(), ask())
+	if err := e.Verdict(context.Background(), ans.AttemptID, "nonsense"); !errors.Is(err, ErrUnknownVerdict) {
+		t.Fatalf("err=%v", err)
+	}
+	if err := e.Verdict(context.Background(), ans.AttemptID, "move"); !errors.Is(err, ErrUnknownAttempt) {
+		t.Fatalf("attempt must stay consumed: %v", err)
+	}
+	if _, ok := collect(t, e.reader)["gateway.verdicts"]; ok {
+		t.Fatal("verdict metric recorded for an unknown code")
+	}
+}
+
+func TestRecordInvalid(t *testing.T) {
+	e := newGateway(t, setup{})
+	e.RecordInvalid(context.Background(), "explain")
+	e.RecordInvalid(context.Background(), "nope")
+	m := collect(t, e.reader)["gateway.requests"]
+	for _, f := range []string{"explain", "unknown"} {
+		if got := sumInt(t, m, map[string]string{"feature": f, "outcome": "invalid"}); got != 1 {
+			t.Fatalf("%s = %d", f, got)
+		}
+	}
+}
+
+func TestNoTextInTelemetry(t *testing.T) {
+	secrets := []string{"SYS-SECRET", "USER-SECRET", "ANSWER-SECRET"}
+	h := func(w http.ResponseWriter, _ *http.Request) { testutil.ChatReply(w, "ANSWER-SECRET", 10, 3) }
+	e := newGateway(t, setup{a: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(500) }, b: h})
+	a := ask()
+	a.System, a.User = "SYS-SECRET", "USER-SECRET"
+	ans, err := e.Complete(context.Background(), a)
+	if err != nil || ans.Text != "ANSWER-SECRET" {
+		t.Fatalf("ans=%+v err=%v", ans, err)
+	}
+	_ = e.Verdict(context.Background(), ans.AttemptID, "ok")
+
+	var all []string
+	names := map[string]bool{}
+	for _, s := range e.spans.GetSpans() {
+		names[s.Name] = true
+		all = append(all, s.Name)
+		all = append(all, attrs(s.Attributes)...)
+		for _, ev := range s.Events {
+			all = append(all, ev.Name)
+			all = append(all, attrs(ev.Attributes)...)
+		}
+	}
+	if !names["gateway.complete"] || !names["gateway.attempt"] {
+		t.Fatalf("spans recorded: %v", names)
+	}
+	var rm metricdata.ResourceMetrics
+	if err := e.reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	if len(rm.ScopeMetrics) == 0 {
+		t.Fatal("no metrics recorded")
+	}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			all = append(all, m.Name)
+			all = append(all, metricAttrs(m)...)
+		}
+	}
+	for _, s := range all {
+		for _, sec := range secrets {
+			if strings.Contains(s, sec) {
+				t.Fatalf("%q leaked into telemetry: %q", sec, s)
+			}
+		}
+	}
+}
+
+func attrs(kvs []attribute.KeyValue) []string {
+	var out []string
+	for _, kv := range kvs {
+		out = append(out, string(kv.Key), kv.Value.String())
+	}
+	return out
+}
+
+func TestNewRejectsMissingAdapter(t *testing.T) {
+	e := newGateway(t, setup{})
+	tel := newTelemetry(t, sdkmetric.NewManualReader(), tracetest.NewInMemoryExporter())
+	ad, _ := provider.New(e.cfg.Targets["a"], provider.NewClient())
+	if _, err := New(e.cfg, map[string]provider.Adapter{"a": ad}, e.st, tel, Deadline); err == nil || !strings.Contains(err.Error(), `"b"`) {
+		t.Fatalf("missing adapter: %v", err)
+	}
+	ads := map[string]provider.Adapter{"a": ad, "b": ad}
+	for name, fn := range map[string]func() (*Gateway, error){
+		"cfg": func() (*Gateway, error) { return New(nil, ads, e.st, tel, Deadline) },
+		"st":  func() (*Gateway, error) { return New(e.cfg, ads, nil, tel, Deadline) },
+		"tel": func() (*Gateway, error) { return New(e.cfg, ads, e.st, nil, Deadline) },
+	} {
+		if _, err := fn(); err == nil {
+			t.Fatalf("nil %s accepted", name)
+		}
+	}
+	if _, err := New(e.cfg, ads, e.st, tel, Deadline); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCompleteClampsReportedUsage(t *testing.T) {
+	h := func(w http.ResponseWriter, _ *http.Request) { testutil.ChatReply(w, "Hi.", 5_000_000, 7_000_000) }
+	e := newGateway(t, setup{a: h})
+	if _, err := e.Complete(context.Background(), ask()); err != nil {
+		t.Fatal(err)
+	}
+	want := e.cfg.Targets["a"].CostMicros(1_000_000, 1_000_000)
+	for _, sc := range []string{store.TargetScope("a"), store.FeatureScope("explain")} {
+		if got := e.spent(t, sc); got != want {
+			t.Fatalf("%s spend %d, want %d", sc, got, want)
+		}
+	}
+}

@@ -1,0 +1,37 @@
+package gateway
+
+import (
+	"context"
+	"regexp"
+)
+
+var attemptIDRE = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// Verdict consumes the attempt record (once) and counts the verdict when the feature allows it.
+func (g *Gateway) Verdict(ctx context.Context, attemptID, verdict string) error {
+	if !attemptIDRE.MatchString(attemptID) {
+		return ErrUnknownAttempt
+	}
+	at, found, err := g.st.TakeAttempt(ctx, attemptID)
+	if err != nil {
+		return ErrStore
+	}
+	f, fok := g.cfg.Features[at.Feature]
+	_, tok := g.cfg.Targets[at.Target]
+	if !found || !fok || !tok {
+		return ErrUnknownAttempt
+	}
+	if !f.AllowsVerdict(verdict) {
+		return ErrUnknownVerdict
+	}
+	g.tel.Verdict(ctx, f.ID, at.Target, verdict)
+	return nil
+}
+
+// RecordInvalid counts a rejected request; unconfigured feature names become "unknown".
+func (g *Gateway) RecordInvalid(ctx context.Context, feature string) {
+	if _, ok := g.cfg.Features[feature]; !ok {
+		feature = "unknown"
+	}
+	g.tel.Request(ctx, feature, "invalid")
+}
