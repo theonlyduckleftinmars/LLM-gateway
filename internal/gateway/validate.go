@@ -36,7 +36,8 @@ func (g *Gateway) Validate(a Ask) error {
 		return &ValidationError{"temperature"}
 	}
 	for i, id := range a.Exclude {
-		if !slices.Contains(f.Targets, id) || slices.Contains(a.Exclude[:i], id) {
+		// "cache" is a retry marker: it names no target but makes this request skip the cache.
+		if (id != cacheTarget && !slices.Contains(f.Targets, id)) || slices.Contains(a.Exclude[:i], id) {
 			return &ValidationError{"exclude"}
 		}
 	}

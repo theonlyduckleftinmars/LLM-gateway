@@ -78,14 +78,17 @@ func (g *Gateway) Complete(ctx context.Context, a Ask) (Answer, error) {
 	defer cancel()
 	ctx, span := g.tel.Tracer.Start(ctx, "gateway.complete")
 	ans, err := g.run(ctx, a)
-	outcome := outcomeOf(err)
+	outcome := outcomeOf(ans, err)
 	span.SetAttributes(attribute.String("feature", a.Feature), attribute.String("outcome", outcome))
 	span.End()
 	g.tel.Request(ctx, a.Feature, outcome)
 	return ans, err
 }
 
-func outcomeOf(err error) string {
+func outcomeOf(ans Answer, err error) string {
+	if err == nil && ans.Cached {
+		return "cache_hit"
+	}
 	if err == nil {
 		return "answered"
 	}
@@ -102,6 +105,10 @@ const (
 
 func (g *Gateway) run(ctx context.Context, a Ask) (Answer, error) {
 	f := g.cfg.Features[a.Feature]
+	key := g.cacheKey(f, a)
+	if ans, hit, err := g.cacheHit(ctx, a, key); hit || err != nil {
+		return ans, err
+	}
 	spent, err := g.st.Spent(ctx, store.FeatureScope(f.ID))
 	if err != nil {
 		return Answer{}, g.storeErr(ctx)
@@ -118,7 +125,7 @@ func (g *Gateway) run(ctx context.Context, a Ask) (Answer, error) {
 			return Answer{}, ErrDeadline
 		}
 		tried++
-		ans, s, err := g.attempt(ctx, a, g.cfg.Targets[id])
+		ans, s, err := g.attempt(ctx, a, g.cfg.Targets[id], key)
 		if err != nil {
 			return Answer{}, err
 		}
@@ -169,7 +176,7 @@ func (g *Gateway) skipReason(ctx context.Context, tg config.Target) (string, err
 	return "skipped_rate", nil
 }
 
-func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target) (Answer, step, error) {
+func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target, key string) (Answer, step, error) {
 	reason, err := g.skipReason(ctx, tg)
 	if err != nil {
 		return Answer{}, failed, g.storeErr(ctx)
@@ -193,7 +200,10 @@ func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target) (Answer,
 	if err != nil {
 		return Answer{}, failed, ErrStore
 	}
-	rec := store.Attempt{Feature: a.Feature, Target: tg.ID, Provider: tg.Adapter, Model: tg.Model}
+	rec := store.Attempt{Feature: a.Feature, Target: tg.ID, Provider: tg.Adapter, Model: tg.Model, CacheKey: key}
+	if key != "" {
+		rec.Text = c.text // kept for a later ok verdict to cache; lives AttemptTTL
+	}
 	if err := g.st.SaveAttempt(wctx, id, rec); err != nil {
 		return Answer{}, failed, g.storeErr(ctx)
 	}

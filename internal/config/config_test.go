@@ -244,3 +244,24 @@ func TestLoadRejectsOpenAIEmptyKeyEnvInProd(t *testing.T) {
 		t.Fatalf("want key_env is required, got %v", err)
 	}
 }
+
+func TestCacheIDReserved(t *testing.T) {
+	for _, what := range []string{"target", "feature"} {
+		m := baseConfig(t)
+		if what == "target" {
+			m["targets"].(raw)["cache"] = targ(m)
+			feat(m)["targets"] = []any{"cache", "haiku"}
+		} else {
+			m["features"].(raw)["cache"] = feat(m)
+		}
+		b, _ := json.Marshal(m)
+		p := filepath.Join(t.TempDir(), "c.json")
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(p, prodEnv, envMap(map[string]string{"ANTHROPIC_API_KEY": secret}))
+		if err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Fatalf("%s named cache: %v", what, err)
+		}
+	}
+}
