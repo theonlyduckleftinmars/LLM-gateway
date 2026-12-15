@@ -1,0 +1,262 @@
+package gateway
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"log/slog"
+	"slices"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+
+	"github.com/theonlyduckleftinmars/LLM-gateway/internal/config"
+	"github.com/theonlyduckleftinmars/LLM-gateway/internal/provider"
+	"github.com/theonlyduckleftinmars/LLM-gateway/internal/store"
+	"github.com/theonlyduckleftinmars/LLM-gateway/internal/telemetry"
+)
+
+const (
+	Deadline          = 10 * time.Second
+	RateLimitCooldown = 60 * time.Second
+	AuthCooldown      = 10 * time.Minute
+
+	writeTimeout = time.Second
+	maxTokenSane = 1_000_000 // keeps the int64 cost maths far from overflow
+)
+
+type Ask struct {
+	Feature, System, User string
+	MaxTokens             int
+	Temperature           *float64
+	Exclude               []string
+}
+
+type Answer struct {
+	Text, AttemptID, Target, Provider, Model string // Provider = target's adapter name
+	Cached                                   bool
+}
+
+var (
+	ErrBudget         = errors.New("budget_exhausted")
+	ErrAllFailed      = errors.New("all_failed")
+	ErrDeadline       = errors.New("deadline")
+	ErrStore          = errors.New("store_unavailable")
+	ErrUnknownAttempt = errors.New("unknown_attempt")
+	ErrUnknownVerdict = errors.New("unknown_verdict")
+)
+
+type Gateway struct {
+	cfg      *config.Config
+	adapters map[string]provider.Adapter // by target ID
+	st       *store.Store
+	tel      *telemetry.Telemetry
+	deadline time.Duration
+}
+
+func New(cfg *config.Config, adapters map[string]provider.Adapter, st *store.Store, tel *telemetry.Telemetry, deadline time.Duration) *Gateway {
+	return &Gateway{cfg: cfg, adapters: adapters, st: st, tel: tel, deadline: deadline}
+}
+
+// Complete assumes Validate passed.
+func (g *Gateway) Complete(ctx context.Context, a Ask) (Answer, error) {
+	ctx, cancel := context.WithTimeout(ctx, g.deadline)
+	defer cancel()
+	ctx, span := g.tel.Tracer.Start(ctx, "gateway.complete")
+	ans, err := g.run(ctx, a)
+	outcome := outcomeOf(err)
+	span.SetAttributes(attribute.String("feature", a.Feature), attribute.String("outcome", outcome))
+	span.End()
+	g.tel.Request(ctx, a.Feature, outcome)
+	return ans, err
+}
+
+func outcomeOf(err error) string {
+	if err == nil {
+		return "answered"
+	}
+	return err.Error() // the sentinel messages are the outcome labels
+}
+
+type step int
+
+const (
+	failed step = iota
+	skipped
+	answered
+)
+
+func (g *Gateway) run(ctx context.Context, a Ask) (Answer, error) {
+	f := g.cfg.Features[a.Feature]
+	spent, err := g.st.Spent(ctx, store.FeatureScope(f.ID))
+	if err != nil {
+		return Answer{}, g.storeErr(ctx)
+	}
+	if spent >= f.DayCapMicros() {
+		return Answer{}, ErrBudget
+	}
+	tried, skips := 0, 0
+	for _, id := range f.Targets {
+		if slices.Contains(a.Exclude, id) {
+			continue
+		}
+		if ctx.Err() != nil {
+			return Answer{}, ErrDeadline
+		}
+		tried++
+		ans, s, err := g.attempt(ctx, a, g.cfg.Targets[id])
+		if err != nil {
+			return Answer{}, err
+		}
+		switch s {
+		case answered:
+			return ans, nil
+		case skipped:
+			skips++
+		}
+	}
+	if ctx.Err() != nil {
+		return Answer{}, ErrDeadline
+	}
+	if tried > 0 && skips == tried {
+		return Answer{}, ErrBudget
+	}
+	return Answer{}, ErrAllFailed
+}
+
+// storeErr maps a store error: a spent request deadline wins over store_unavailable.
+func (g *Gateway) storeErr(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ErrDeadline
+	}
+	return ErrStore
+}
+
+// skipReason checks cooldown, target budget and rate bucket, in that order.
+func (g *Gateway) skipReason(ctx context.Context, tg config.Target) (string, error) {
+	cooling, err := g.st.Cooling(ctx, tg.ID)
+	if err != nil {
+		return "", err
+	}
+	if cooling {
+		return "skipped_cooldown", nil
+	}
+	spent, err := g.st.Spent(ctx, store.TargetScope(tg.ID))
+	if err != nil {
+		return "", err
+	}
+	if spent >= tg.DayCapMicros() {
+		return "skipped_budget", nil
+	}
+	ok, err := g.st.TakeToken(ctx, tg.ID, tg.PerMinute)
+	if err != nil || ok {
+		return "", err
+	}
+	return "skipped_rate", nil
+}
+
+func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target) (Answer, step, error) {
+	reason, err := g.skipReason(ctx, tg)
+	if err != nil {
+		return Answer{}, failed, g.storeErr(ctx)
+	}
+	if reason != "" {
+		g.tel.Attempt(ctx, telemetry.AttemptRecord{Feature: a.Feature, Target: tg.ID, Result: reason})
+		return Answer{}, skipped, nil
+	}
+	ad, ok := g.adapters[tg.ID]
+	if !ok {
+		return Answer{}, failed, nil
+	}
+	c := g.call(ctx, ad, a, tg)
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+	defer cancel()
+	if err := g.settle(wctx, a, tg, c); err != nil {
+		return Answer{}, failed, g.storeErr(ctx)
+	}
+	g.tel.Attempt(ctx, telemetry.AttemptRecord{Feature: a.Feature, Target: tg.ID, Result: c.result,
+		Seconds: c.seconds, TokensIn: c.tokensIn, TokensOut: c.tokensOut, CostMicros: c.cost})
+	if c.perr != nil {
+		return Answer{}, failed, nil
+	}
+	id, err := newID()
+	if err != nil {
+		return Answer{}, failed, ErrStore
+	}
+	rec := store.Attempt{Feature: a.Feature, Target: tg.ID, Provider: tg.Adapter, Model: tg.Model}
+	if err := g.st.SaveAttempt(wctx, id, rec); err != nil {
+		return Answer{}, failed, g.storeErr(ctx)
+	}
+	return Answer{Text: c.text, AttemptID: id, Target: tg.ID, Provider: tg.Adapter, Model: tg.Model}, answered, nil
+}
+
+// settle charges the target and feature and sets any cooldown.
+func (g *Gateway) settle(ctx context.Context, a Ask, tg config.Target, c callResult) error {
+	if c.cost > 0 {
+		if err := g.st.Charge(ctx, c.cost, store.TargetScope(tg.ID), store.FeatureScope(a.Feature)); err != nil {
+			return err
+		}
+	}
+	if c.perr == nil {
+		return nil
+	}
+	switch c.perr.Code {
+	case provider.RateLimited:
+		return g.st.Cool(ctx, tg.ID, RateLimitCooldown)
+	case provider.Auth:
+		slog.Warn("provider_auth", "target", tg.ID)
+		return g.st.Cool(ctx, tg.ID, AuthCooldown)
+	}
+	return nil
+}
+
+type callResult struct {
+	text                string
+	perr                *provider.Error
+	result              string
+	tokensIn, tokensOut int
+	cost                int64
+	seconds             float64
+}
+
+// call runs one provider call under the per-attempt timeout and works out what to charge:
+// usage after a 200, the estimate when no response arrived, nothing for an HTTP error status.
+func (g *Gateway) call(ctx context.Context, ad provider.Adapter, a Ask, tg config.Target) callResult {
+	actx, cancel := context.WithTimeout(ctx, tg.Timeout())
+	defer cancel()
+	actx, span := g.tel.Tracer.Start(actx, "gateway.attempt")
+	start := time.Now()
+	res, err := ad.Call(actx, provider.Request{System: a.System, User: a.User, MaxTokens: a.MaxTokens, Temperature: a.Temperature})
+	c := callResult{text: res.Text, result: "ok", seconds: time.Since(start).Seconds()}
+	status := 200
+	if err != nil {
+		if !errors.As(err, &c.perr) {
+			c.perr = &provider.Error{Code: provider.ServerError} // unknown error: treat as no response
+		}
+		c.result, status = string(c.perr.Code), c.perr.Status
+	}
+	if status == 200 || status == 0 {
+		c.tokensIn, c.tokensOut = estimate(a)
+		if status == 200 && res.UsageKnown {
+			c.tokensIn, c.tokensOut = res.TokensIn, res.TokensOut
+		}
+		c.tokensIn, c.tokensOut = min(c.tokensIn, maxTokenSane), min(c.tokensOut, maxTokenSane)
+		c.cost = tg.CostMicros(c.tokensIn, c.tokensOut)
+	}
+	span.SetAttributes(attribute.String("target", tg.ID), attribute.String("provider", tg.Adapter),
+		attribute.String("model", tg.Model), attribute.String("result", c.result), attribute.Int("status", status),
+		attribute.Int("tokens", c.tokensIn+c.tokensOut), attribute.Int64("cost", c.cost))
+	span.End()
+	return c
+}
+
+func estimate(a Ask) (in, out int) { return (len(a.System)+len(a.User))/3 + 1, a.MaxTokens }
+
+func newID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
