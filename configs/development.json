@@ -1,0 +1,25 @@
+{
+  "features": {
+    "explain": {
+      "targets": ["ollama"],
+      "max_tokens_cap": 200,
+      "usd_per_day": 1.0,
+      "cache_days": 30,
+      "verdicts": ["size", "sentences", "paragraph", "characters", "link", "move",
+                   "square", "piece", "owner", "piece_square", "number", "word"]
+    }
+  },
+  "targets": {
+    "ollama": {
+      "adapter": "openai",
+      "base_url": "http://host.docker.internal:11434/v1",
+      "key_env": "",
+      "model": "llama3.2:3b",
+      "usd_per_mtok_in": 0,
+      "usd_per_mtok_out": 0,
+      "usd_per_day": 1.0,
+      "per_minute": 600,
+      "timeout_ms": 30000
+    }
+  }
+}
