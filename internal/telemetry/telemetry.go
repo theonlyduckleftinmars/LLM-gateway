@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
@@ -71,6 +73,10 @@ func Setup(ctx context.Context, getenv func(string) string) (*Telemetry, error) 
 	if getenv(endpointEnv) == "" {
 		return New(tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider(), nil)
 	}
+	// SDK errors embed the endpoint URL and the collector's response body; log a fixed code only.
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {
+		slog.Error("telemetry_export_failed")
+	}))
 	res := resource.NewSchemaless(semconv.ServiceName(serviceName))
 	te, err := otlptracehttp.New(ctx)
 	if err != nil {
@@ -83,7 +89,10 @@ func Setup(ctx context.Context, getenv func(string) string) (*Telemetry, error) 
 	tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(te), sdktrace.WithResource(res))
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewPeriodicReader(me)), sdkmetric.WithResource(res))
 	shutdown := func(ctx context.Context) error {
-		return errors.Join(tp.Shutdown(ctx), mp.Shutdown(ctx))
+		if errors.Join(tp.Shutdown(ctx), mp.Shutdown(ctx)) != nil {
+			return errors.New("telemetry_shutdown_failed")
+		}
+		return nil
 	}
 	t, err := New(tp, mp, shutdown)
 	if err != nil {

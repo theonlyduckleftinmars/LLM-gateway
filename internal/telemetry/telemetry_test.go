@@ -1,8 +1,17 @@
 package telemetry
 
 import (
+	"bytes"
 	"context"
+	"log"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -96,13 +105,61 @@ func TestSetupWithoutEndpointIsNoop(t *testing.T) {
 	}
 }
 
-func TestSetupWithEndpointBuildsExportersAndShutsDown(t *testing.T) {
-	env := map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:1"}
-	tel, err := Setup(context.Background(), func(k string) string { return env[k] })
-	if err != nil || tel == nil {
-		t.Fatalf("Setup = %v, %v", tel, err)
+func TestExportFailureLeaksNothing(t *testing.T) {
+	const marker = "SECRET-BODY-MARKER"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, marker, http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", srv.URL+"/secretpath")
+	t.Setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "2000")
+
+	var buf syncBuf
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(old)
+	log.SetOutput(&buf) // SDK default handler writes via the log package
+	defer log.SetOutput(os.Stderr)
+
+	tel, err := Setup(context.Background(), os.Getenv)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_ = tel.Shutdown(context.Background()) // export to a dead port may error; only construction matters
+	ctx := context.Background()
+	tel.Request(ctx, "explain", "answered")
+	_, span := tel.Tracer.Start(ctx, "x")
+	span.End()
+	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	serr := tel.Shutdown(sctx)
+
+	out := buf.String()
+	if serr != nil {
+		out += serr.Error()
+	}
+	host := strings.TrimPrefix(srv.URL, "http://")
+	for _, bad := range []string{srv.URL, host, marker, "secretpath"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("output leaks %q: %s", bad, out)
+		}
+	}
+}
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 func match(attrs []attribute.KeyValue, kv map[string]string) bool {
