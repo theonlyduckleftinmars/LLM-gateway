@@ -1,0 +1,14 @@
+services:
+  valkey:
+    image: valkey/valkey:9.2.2-alpine
+    command: ["valkey-server", "--maxmemory-policy", "noeviction", "--save", "", "--appendonly", "no"]
+  dev:
+    image: golang:1.27.4
+    working_dir: /src
+    volumes: [".:/src", "gomod:/go/pkg/mod", "gocache:/root/.cache/go-build"]
+    environment:
+      REDIS_TEST_URL: redis://valkey:6379/0
+    depends_on: [valkey]
+volumes:
+  gomod: {}
+  gocache: {}

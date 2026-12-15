@@ -1,0 +1,25 @@
+{
+  "features": {
+    "explain": {
+      "targets": ["haiku"],
+      "max_tokens_cap": 200,
+      "usd_per_day": 0.10,
+      "cache_days": 30,
+      "verdicts": ["size", "sentences", "paragraph", "characters", "link", "move",
+                   "square", "piece", "owner", "piece_square", "number", "word"]
+    }
+  },
+  "targets": {
+    "haiku": {
+      "adapter": "anthropic",
+      "base_url": "https://api.anthropic.com",
+      "key_env": "ANTHROPIC_API_KEY",
+      "model": "claude-haiku-5-5",
+      "usd_per_mtok_in": 0.10,
+      "usd_per_mtok_out": 0.50,
+      "usd_per_day": 0.10,
+      "per_minute": 50,
+      "timeout_ms": 6000
+    }
+  }
+}
