@@ -26,14 +26,13 @@ import (
 
 const (
 	redisTimeout  = 500 * time.Millisecond
-	shutdownGrace = 10 * time.Second
+	shutdownGrace = 12 * time.Second // request deadline 10 s plus 1 s of post-call writes
 	telemetryWait = 5 * time.Second
 )
 
-// Fixed texts: config.Env and config.Target hold secrets, so errors from them are never passed on.
+// Fixed texts for failures whose underlying errors are not shown. config.LoadEnv and config.Load
+// errors are: they name fields only, never values (their tests prove it).
 var (
-	errEnv      = errors.New("invalid_environment")
-	errConfig   = errors.New("invalid_config")
 	errRedis    = errors.New("store_unavailable")
 	errTelem    = errors.New("telemetry_setup_failed")
 	errGateway  = errors.New("gateway_setup_failed")
@@ -53,13 +52,14 @@ func main() {
 }
 
 func run(ctx context.Context, getenv func(string) string, stdout io.Writer) error {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(stdout, nil)))
 	env, err := config.LoadEnv(getenv)
 	if err != nil {
-		return errEnv
+		return fmt.Errorf("invalid_environment: %w", err)
 	}
 	cfg, err := config.Load(env.ConfigPath, env, getenv)
 	if err != nil {
-		return errConfig
+		return fmt.Errorf("invalid_config: %w", err)
 	}
 	adapters, err := buildAdapters(cfg)
 	if err != nil {
@@ -84,10 +84,14 @@ func run(ctx context.Context, getenv func(string) string, stdout io.Writer) erro
 		return errListen
 	}
 	srv := &http.Server{
-		Handler:           api.NewHandler(g, env.GatewayToken, st.Ping, slog.New(slog.NewJSONHandler(stdout, nil))),
+		Handler:           api.NewHandler(g, env.GatewayToken, st.Ping, slog.Default()),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second,
 	}
+	if getenv("OTEL_EXPORTER_OTLP_ENDPOINT") == "" {
+		slog.Info("telemetry_off")
+	}
+	slog.Info("listening", "port", env.Port)
 	return serve(ctx, srv, ln, tel)
 }
 
@@ -111,6 +115,7 @@ func connect(ctx context.Context, url string) (*redis.Client, error) {
 		return nil, errRedis
 	}
 	opts.DialTimeout, opts.ReadTimeout, opts.WriteTimeout, opts.MaxRetries = redisTimeout, redisTimeout, redisTimeout, 1
+	opts.ContextTimeoutEnabled = true // context deadlines (the /healthz bound, the request deadline) reach Redis
 	rdb := redis.NewClient(opts)
 	if rdb.Ping(ctx).Err() != nil {
 		_ = rdb.Close()

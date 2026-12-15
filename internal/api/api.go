@@ -42,6 +42,13 @@ func NewHandler(g *gateway.Gateway, token string, ping func(context.Context) err
 	mux.HandleFunc("POST /v1/complete", s.route("complete", true, s.complete))
 	mux.HandleFunc("POST /v1/verdicts", s.route("verdicts", true, s.verdicts))
 	mux.HandleFunc("GET /healthz", s.route("healthz", false, s.healthz))
+	// Method-less patterns lose to the method ones above, so they catch only a wrong method (405,
+	// before auth: no handler runs); "/" catches every unknown path (404).
+	notAllowed := func(http.ResponseWriter, *http.Request) reply { return fail("method_not_allowed") }
+	for _, path := range []string{"/v1/complete", "/v1/verdicts", "/healthz"} {
+		mux.HandleFunc(path, s.route("method_not_allowed", false, notAllowed))
+	}
+	mux.HandleFunc("/", s.route("not_found", false, func(http.ResponseWriter, *http.Request) reply { return fail("not_found") }))
 	return mux
 }
 

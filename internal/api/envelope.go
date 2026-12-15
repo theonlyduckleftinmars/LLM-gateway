@@ -17,17 +17,19 @@ type apiError struct {
 
 // errors holds one status and one fixed sentence per code; nothing request-derived reaches a message.
 var errorTable = map[string]apiError{
-	"bad_request":       {http.StatusBadRequest, "The request body is malformed."},
-	"unauthorized":      {http.StatusUnauthorized, "Missing or invalid credentials."},
-	"unknown_attempt":   {http.StatusNotFound, "The attempt is unknown or has expired."},
-	"payload_too_large": {http.StatusRequestEntityTooLarge, "The request body is too large."},
-	"invalid_request":   {http.StatusUnprocessableEntity, "The request is not valid."},
-	"unknown_verdict":   {http.StatusUnprocessableEntity, "The verdict is not allowed for this feature."},
-	"budget_exhausted":  {http.StatusTooManyRequests, "The daily budget is exhausted."},
-	"internal_error":    {http.StatusInternalServerError, "Internal error."},
-	"all_failed":        {http.StatusServiceUnavailable, "Every provider failed."},
-	"store_unavailable": {http.StatusServiceUnavailable, "The store is unavailable."},
-	"deadline":          {http.StatusGatewayTimeout, "The request deadline passed."},
+	"bad_request":        {http.StatusBadRequest, "The request body is malformed."},
+	"unauthorized":       {http.StatusUnauthorized, "Missing or invalid credentials."},
+	"not_found":          {http.StatusNotFound, "That was not found."},
+	"method_not_allowed": {http.StatusMethodNotAllowed, "That method is not allowed here."},
+	"unknown_attempt":    {http.StatusNotFound, "The attempt is unknown or has expired."},
+	"payload_too_large":  {http.StatusRequestEntityTooLarge, "The request body is too large."},
+	"invalid_request":    {http.StatusUnprocessableEntity, "The request is not valid."},
+	"unknown_verdict":    {http.StatusUnprocessableEntity, "The verdict is not allowed for this feature."},
+	"budget_exhausted":   {http.StatusTooManyRequests, "The daily budget is exhausted."},
+	"internal_error":     {http.StatusInternalServerError, "Internal error."},
+	"all_failed":         {http.StatusServiceUnavailable, "Every provider failed."},
+	"store_unavailable":  {http.StatusServiceUnavailable, "The store is unavailable."},
+	"deadline":           {http.StatusGatewayTimeout, "The request deadline passed."},
 }
 
 // reply is what a route returns; the wrapper writes and logs it.

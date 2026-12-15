@@ -264,3 +264,34 @@ func TestLogsHoldNoText(t *testing.T) {
 		}
 	}
 }
+
+func TestUnknownPathAndMethodUseEnvelope(t *testing.T) {
+	var buf bytes.Buffer
+	r := newRig(t, opts{log: &buf})
+	hex16 := regexp.MustCompile(`^[0-9a-f]{16}$`)
+	cases := []struct {
+		name, method, path, auth string
+		status                   int
+		code, msg                string
+	}{
+		{"unknown path", "GET", "/nope", "", 404, "not_found", "That was not found."},
+		{"unknown path authed", "POST", "/v1/other", "Bearer " + token, 404, "not_found", "That was not found."},
+		{"wrong method complete", "GET", "/v1/complete", "", 405, "method_not_allowed", "That method is not allowed here."},
+		{"wrong method verdicts", "PUT", "/v1/verdicts", "Bearer " + token, 405, "method_not_allowed", "That method is not allowed here."},
+		{"wrong method healthz", "POST", "/healthz", "", 405, "method_not_allowed", "That method is not allowed here."},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp, m := r.do(t, c.method, c.path, c.auth, "")
+			wantErr(t, resp, m, c.status, c.code)
+			e := m["error"].(map[string]any)
+			rid := resp.Header.Get("X-Request-Id")
+			if e["message"] != c.msg || !hex16.MatchString(rid) || e["request_id"] != rid {
+				t.Fatalf("message %v, request id %q vs %v", e["message"], rid, e["request_id"])
+			}
+		})
+	}
+	if !strings.Contains(buf.String(), `"code":"not_found"`) || !strings.Contains(buf.String(), `"code":"method_not_allowed"`) {
+		t.Fatalf("no request log lines: %s", buf.String())
+	}
+}
