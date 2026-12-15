@@ -222,3 +222,50 @@ func TestCacheKey(t *testing.T) {
 		t.Fatal("fields not delimited")
 	}
 }
+
+func TestCacheKeyLengthPrefixesEachModel(t *testing.T) {
+	if CacheKey("f", []string{"a,b"}, "s", "u", 1) == CacheKey("f", []string{"a", "b"}, "s", "u", 1) {
+		t.Fatal("model list is ambiguous")
+	}
+}
+
+func TestVerdictSurvivesCancelledContext(t *testing.T) {
+	e := newGateway(t, setup{cacheDays: 30})
+	ans, err := e.Complete(context.Background(), ask())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := e.Verdict(ctx, ans.AttemptID, "ok"); err != nil {
+		t.Fatalf("verdict: %v", err)
+	}
+	if n := len(e.rdb.Keys(context.Background(), e.prefix+"cache:*").Val()); n != 1 {
+		t.Fatalf("%d cache keys after ok verdict", n)
+	}
+	if err := e.Verdict(context.Background(), ans.AttemptID, "ok"); !errors.Is(err, ErrUnknownAttempt) {
+		t.Fatalf("attempt not consumed: %v", err)
+	}
+	hit := hitCached(t, e)
+	if err := e.Verdict(ctx, hit.AttemptID, "word"); err != nil {
+		t.Fatalf("evict verdict: %v", err)
+	}
+	if n := len(e.rdb.Keys(context.Background(), e.prefix+"cache:*").Val()); n != 0 {
+		t.Fatalf("%d cache keys after refusal", n)
+	}
+}
+
+func TestVerdictNeverWritesCacheWhenCacheDaysZero(t *testing.T) {
+	e := newGateway(t, setup{})
+	rec := store.Attempt{Feature: "explain", Target: "a", CacheKey: "stale", Text: "t"}
+	id := "0123456789abcdef0123456789abcdef"
+	if err := e.st.SaveAttempt(context.Background(), id, rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Verdict(context.Background(), id, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.rdb.Keys(context.Background(), e.prefix+"cache:*").Val()); n != 0 {
+		t.Fatalf("%d cache keys with cache_days 0", n)
+	}
+}

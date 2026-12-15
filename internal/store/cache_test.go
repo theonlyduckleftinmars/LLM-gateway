@@ -47,3 +47,15 @@ func TestCacheStoreErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestCachePutRejectsNonPositiveTTL(t *testing.T) {
+	s, rdb, prefix := newStore(t, nil)
+	for _, ttl := range []time.Duration{0, -time.Second} {
+		if err := s.CachePut(context.Background(), "k", "t", ttl); err == nil {
+			t.Fatalf("ttl %v accepted", ttl)
+		}
+	}
+	if rdb.Exists(context.Background(), prefix+"cache:k").Val() != 0 {
+		t.Fatal("entry written")
+	}
+}

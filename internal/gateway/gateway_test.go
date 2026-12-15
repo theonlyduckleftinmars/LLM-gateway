@@ -3,9 +3,12 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -111,8 +114,8 @@ func (e *env) spent(t *testing.T, scope string) int64 {
 	return n
 }
 
-func (e *env) estimate() int64 { // ask(): (3+3)/3+1 in, 100 out
-	return e.cfg.Targets["a"].CostMicros(3, 100)
+func (e *env) estimate() int64 { // ask(): (3+3)/2+1 in, 100 out
+	return e.cfg.Targets["a"].CostMicros(4, 100)
 }
 
 func TestCompleteFirstTargetAnswers(t *testing.T) {
@@ -388,6 +391,17 @@ func TestNoTextInTelemetry(t *testing.T) {
 	if !names["gateway.complete"] || !names["gateway.attempt"] {
 		t.Fatalf("spans recorded: %v", names)
 	}
+	has := map[string]bool{}
+	for _, s := range e.spans.GetSpans() {
+		for _, kv := range s.Attributes {
+			has[s.Name+"/"+string(kv.Key)] = true
+		}
+	}
+	for _, k := range []string{"gateway.attempt/tokens_in", "gateway.attempt/tokens_out", "gateway.complete/cached"} {
+		if !has[k] {
+			t.Fatalf("span attribute %s missing: %v", k, has)
+		}
+	}
 	var rm metricdata.ResourceMetrics
 	if err := e.reader.Collect(context.Background(), &rm); err != nil {
 		t.Fatal(err)
@@ -451,5 +465,69 @@ func TestCompleteClampsReportedUsage(t *testing.T) {
 		if got := e.spent(t, sc); got != want {
 			t.Fatalf("%s spend %d, want %d", sc, got, want)
 		}
+	}
+}
+
+func TestSkippedAttemptRecordsNoLatency(t *testing.T) {
+	e := newGateway(t, setup{})
+	if err := e.st.Cool(context.Background(), "a", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Complete(context.Background(), ask()); err != nil {
+		t.Fatal(err)
+	}
+	if got := attemptCount(t, e, "a", "skipped_cooldown"); got != 1 {
+		t.Fatalf("skipped_cooldown = %d", got)
+	}
+	for _, dp := range collect(t, e.reader)["gateway.attempt.duration"].Data.(metricdata.Histogram[float64]).DataPoints {
+		if v, _ := dp.Attributes.Value("target"); v.AsString() == "a" {
+			t.Fatalf("latency recorded for a skipped attempt: %+v", dp)
+		}
+	}
+}
+
+// failCharges makes the post-call spend write (an INCRBY pipeline) fail.
+type failCharges struct{ redis.Hook }
+
+func (failCharges) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (failCharges) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return next
+}
+func (failCharges) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		if len(cmds) > 0 && cmds[0].Name() == "incrby" {
+			return errors.New("injected")
+		}
+		return next(ctx, cmds)
+	}
+}
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
+func (s *syncBuf) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+func TestLostChargeIsLogged(t *testing.T) {
+	buf := &syncBuf{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	e := newGateway(t, setup{})
+	e.rdb.AddHook(failCharges{})
+	if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrStore) {
+		t.Fatalf("err=%v", err)
+	}
+	out := buf.String()
+	cost := e.cfg.Targets["a"].CostMicros(10, 3)
+	for _, want := range []string{`"msg":"charge_failed"`, `"target":"a"`, fmt.Sprintf(`"micros":%d`, cost)} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %s in %s", want, out)
+		}
+	}
+	if strings.Contains(out, "injected") {
+		t.Fatalf("error text logged: %s", out)
 	}
 }

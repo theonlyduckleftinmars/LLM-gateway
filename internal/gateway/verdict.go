@@ -12,6 +12,9 @@ func (g *Gateway) Verdict(ctx context.Context, attemptID, verdict string) error 
 	if !attemptIDRE.MatchString(attemptID) {
 		return ErrUnknownAttempt
 	}
+	// Detached: once GETDEL has consumed the attempt, a caller timeout must not lose the verdict or its cache effect.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+	defer cancel()
 	at, found, err := g.st.TakeAttempt(ctx, attemptID)
 	if err != nil {
 		return ErrStore
