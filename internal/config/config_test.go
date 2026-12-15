@@ -155,6 +155,8 @@ func TestLoadRejects(t *testing.T) {
 		{"url unspecified", func(m raw) { targ(m)["base_url"] = "https://0.0.0.0" }, prodEnv, nil},
 		{"url mapped loopback", func(m raw) { targ(m)["base_url"] = "https://[::ffff:127.0.0.1]" }, prodEnv, nil},
 		{"url multicast", func(m raw) { targ(m)["base_url"] = "https://224.0.0.1" }, prodEnv, nil},
+		{"url port only", func(m raw) { targ(m)["base_url"] = "https://:443" }, prodEnv, nil},
+		{"url port only path", func(m raw) { targ(m)["base_url"] = "https://:443/x" }, prodEnv, nil},
 		{"url empty host", func(m raw) { targ(m)["base_url"] = "https:///x" }, prodEnv, nil},
 		{"price in zero in prod", func(m raw) { targ(m)["usd_per_mtok_in"] = 0 }, prodEnv, nil},
 		{"price out zero in prod", func(m raw) { targ(m)["usd_per_mtok_out"] = 0 }, prodEnv, nil},
@@ -225,5 +227,20 @@ func TestLoadEmptyProviderKeyCountsAsUnset(t *testing.T) {
 	_, err := Load("../../configs/development.json", devEnv, envMap(map[string]string{"ANTHROPIC_API_KEY": ""}))
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLoadRejectsOpenAIEmptyKeyEnvInProd(t *testing.T) {
+	m := baseConfig(t)
+	targ(m)["adapter"] = "openai"
+	targ(m)["key_env"] = ""
+	b, _ := json.Marshal(m)
+	p := filepath.Join(t.TempDir(), "c.json")
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Load(p, prodEnv, envMap(map[string]string{}))
+	if err == nil || !strings.Contains(err.Error(), "key_env is required") {
+		t.Fatalf("want key_env is required, got %v", err)
 	}
 }

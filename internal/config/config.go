@@ -216,7 +216,7 @@ func (t Target) validate(env Env, getenv func(string) string) error {
 func validBaseURL(raw string, dev bool) error {
 	u, err := url.Parse(raw)
 	switch {
-	case err != nil || u.Host == "":
+	case err != nil || u.Hostname() == "":
 		return errors.New("base_url is not a valid URL")
 	case u.User != nil || strings.ContainsAny(raw, "?#"):
 		return errors.New("base_url must not have userinfo, query or fragment")
