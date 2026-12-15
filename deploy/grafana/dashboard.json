@@ -113,7 +113,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "1 - (sum(increase(gateway_verdicts_total{verdict=\"ok\"}[1h])) / sum(increase(gateway_requests_total{outcome=\"answered\"}[1h])))",
+          "expr": "1 - (sum(increase(gateway_verdicts_total{verdict=\"ok\"}[1h])) / sum(increase(gateway_requests_total{outcome!=\"invalid\"}[1h])))",
           "legendFormat": "fallback rate"
         }
       ],
