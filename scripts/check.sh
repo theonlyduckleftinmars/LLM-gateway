@@ -14,7 +14,8 @@ echo "-- go test -race"; go test -race -coverprofile=cover.out ./internal/...
 echo "-- coverage gate (>= 80.0%)"
 total=$(go tool cover -func=cover.out | awk "/^total:/ {sub(\"%\",\"\",\$3); print \$3}")
 echo "total coverage: ${total}%"
-awk -v t="$total" "BEGIN { exit !(t >= 80.0) }" || { echo "coverage below 80.0%"; exit 1; }
+case "$total" in ""|*[!0-9.]*) echo "no numeric coverage total"; exit 1;; esac
+awk -v t="$total" "BEGIN { exit !(t+0 >= 80.0) }" || { echo "coverage below 80.0%"; exit 1; }
 '
 
 echo "== markdown guard =="
