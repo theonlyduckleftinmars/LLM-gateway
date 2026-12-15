@@ -17,12 +17,15 @@ import (
 	"unicode"
 )
 
-const microsPerUSD = 1e6
+const (
+	microsPerUSD  = 1e6
+	maxUSDPerDay  = 100.0  // owner ruling: dollar ceilings
+	maxUSDPerMTok = 1000.0 // per million tokens
+)
 
 var (
 	idRE      = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 	verdictRE = regexp.MustCompile(`^[a-z_]{1,32}$`)
-	keyEnvRE  = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,63}$`)
 )
 
 // Target is one provider and model with its prices and limits.
@@ -156,8 +159,8 @@ func (f Feature) validate(targets map[string]Target, used map[string]bool) error
 	switch {
 	case f.MaxTokensCap < 1 || f.MaxTokensCap > 4096:
 		return errors.New(p + "max_tokens_cap must be 1 to 4096")
-	case !(f.USDPerDay > 0):
-		return errors.New(p + "usd_per_day must be above 0")
+	case !(f.USDPerDay > 0) || f.USDPerDay > maxUSDPerDay:
+		return errors.New(p + "usd_per_day must be above 0 and at most 100")
 	case f.CacheDays < 0 || f.CacheDays > 90:
 		return errors.New(p + "cache_days must be 0 to 90")
 	}
@@ -185,10 +188,11 @@ func (t Target) validate(env Env, getenv func(string) string) error {
 	switch {
 	case t.Model == "" || len(t.Model) > 128:
 		return errors.New(p + "model must be 1 to 128 bytes")
-	case !(t.USDPerMTokIn >= 0) || !(t.USDPerMTokOut >= 0):
-		return errors.New(p + "prices must not be negative")
-	case !(t.USDPerDay > 0):
-		return errors.New(p + "usd_per_day must be above 0")
+	case !(t.USDPerMTokIn >= 0) || !(t.USDPerMTokOut >= 0) ||
+		t.USDPerMTokIn > maxUSDPerMTok || t.USDPerMTokOut > maxUSDPerMTok:
+		return errors.New(p + "prices must be 0 to 1000 per million tokens")
+	case !(t.USDPerDay > 0) || t.USDPerDay > maxUSDPerDay:
+		return errors.New(p + "usd_per_day must be above 0 and at most 100")
 	case t.PerMinute < 1 || t.PerMinute > 10000:
 		return errors.New(p + "per_minute must be 1 to 10000")
 	case t.TimeoutMS < 100 || t.TimeoutMS > 30000:
@@ -200,8 +204,8 @@ func (t Target) validate(env Env, getenv func(string) string) error {
 		}
 		return errors.New(p + "key_env is required")
 	}
-	if !keyEnvRE.MatchString(t.KeyEnv) {
-		return errors.New(p + "key_env is invalid")
+	if !slices.Contains(ProviderKeyEnvs, t.KeyEnv) {
+		return errors.New(p + "key_env must be a provider key variable")
 	}
 	return validKey(p+"key from "+t.KeyEnv, getenv(t.KeyEnv))
 }

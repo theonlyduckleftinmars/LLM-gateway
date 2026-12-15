@@ -105,7 +105,6 @@ func TestLoadRejects(t *testing.T) {
 		{"unknown field", func(m raw) { m["extra"] = 1 }, prodEnv, nil},
 		{"unknown target field", func(m raw) { targ(m)["extra"] = 1 }, prodEnv, nil},
 		{"bad feature id", func(m raw) { m["features"].(raw)["Bad!"] = feat(m) }, prodEnv, nil},
-		{"bad target id", func(m raw) { m["targets"].(raw)["Bad!"] = targ(m) }, prodEnv, nil},
 		{"no features", func(m raw) { m["features"] = raw{} }, prodEnv, nil},
 		{"no targets in feature", func(m raw) { feat(m)["targets"] = []any{} }, prodEnv, nil},
 		{"duplicate target", func(m raw) { feat(m)["targets"] = []any{"haiku", "haiku"} }, prodEnv, nil},
@@ -136,6 +135,16 @@ func TestLoadRejects(t *testing.T) {
 		{"timeout small", func(m raw) { targ(m)["timeout_ms"] = 99 }, prodEnv, nil},
 		{"timeout big", func(m raw) { targ(m)["timeout_ms"] = 30001 }, prodEnv, nil},
 		{"key_env bad", func(m raw) { targ(m)["key_env"] = "lower_case" }, prodEnv, map[string]string{"lower_case": secret}},
+		{"key_env not a provider key", func(m raw) { targ(m)["key_env"] = "GATEWAY_TOKEN" }, prodEnv, map[string]string{"GATEWAY_TOKEN": secret}},
+		{"key_env empty openai prod", func(m raw) {
+			targ(m)["adapter"] = "openai"
+			targ(m)["key_env"] = ""
+		}, prodEnv, nil},
+		{"feature usd over ceiling", func(m raw) { feat(m)["usd_per_day"] = 100.01 }, prodEnv, nil},
+		{"feature usd huge", func(m raw) { feat(m)["usd_per_day"] = 1e300 }, prodEnv, nil},
+		{"target usd over ceiling", func(m raw) { targ(m)["usd_per_day"] = 100.01 }, prodEnv, nil},
+		{"price in over ceiling", func(m raw) { targ(m)["usd_per_mtok_in"] = 1000.01 }, prodEnv, nil},
+		{"price out over ceiling", func(m raw) { targ(m)["usd_per_mtok_out"] = 1000.01 }, prodEnv, nil},
 		{"key_env empty in prod", func(m raw) { targ(m)["key_env"] = "" }, prodEnv, nil},
 		{"key_env empty anthropic dev", func(m raw) { targ(m)["key_env"] = "" }, devEnv, nil},
 		{"key missing", func(m raw) {}, prodEnv, map[string]string{}},
@@ -165,5 +174,36 @@ func TestLoadRejects(t *testing.T) {
 				t.Fatal("error leaks key value")
 			}
 		})
+	}
+}
+
+func TestLoadRejectsBadTargetID(t *testing.T) {
+	m := baseConfig(t)
+	m["targets"].(raw)["Bad!"] = targ(m)
+	feat(m)["targets"] = []any{"Bad!", "haiku"}
+	b, _ := json.Marshal(m)
+	p := filepath.Join(t.TempDir(), "c.json")
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Load(p, prodEnv, envMap(map[string]string{"ANTHROPIC_API_KEY": secret}))
+	if err == nil || !strings.Contains(err.Error(), "target id") {
+		t.Fatalf("expected target id error, got %v", err)
+	}
+}
+
+func TestLoadAcceptsCeilings(t *testing.T) {
+	m := baseConfig(t)
+	feat(m)["usd_per_day"] = 100
+	targ(m)["usd_per_day"] = 100
+	targ(m)["usd_per_mtok_in"] = 1000
+	targ(m)["usd_per_mtok_out"] = 1000
+	b, _ := json.Marshal(m)
+	p := filepath.Join(t.TempDir(), "c.json")
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(p, prodEnv, envMap(map[string]string{"ANTHROPIC_API_KEY": secret})); err != nil {
+		t.Fatal(err)
 	}
 }
