@@ -1,3 +1,30 @@
+# Local development for the LLM gateway.
+#
+# Checks (Go runs in Docker; there is no host Go):
+#   scripts/check.sh                  gofmt, vet, staticcheck, govulncheck, race tests, coverage, gitleaks
+#   docker compose run --rm dev go test ./...
+#
+# Run the gateway locally:
+#   1. cp .env.example .env           (.env is git-ignored and optional; never commit it)
+#   2. Make a token and put it in .env as GATEWAY_TOKEN:
+#        openssl rand -hex 32
+#      The token must match [A-Za-z0-9_-]{43,256}; use hex, because base64's + / = are refused.
+#   3. docker compose --profile run up -d
+#      curl -s localhost:8080/healthz              (200 once Valkey answers)
+#
+# With Ollama (the only target in configs/development.json): run Ollama on the host and
+# `ollama pull llama3.2:3b` yourself, then GATEWAY_TOKEN=<token> scripts/smoke.sh
+# (expects 200, 200, 204, then cached: true).
+# Without Ollama the gateway still starts and /healthz answers, but a complete call
+# fails with 503 all_failed. That is expected.
+#
+# Telemetry: add --profile telemetry (docker compose --profile run --profile telemetry up -d),
+# uncomment OTEL_EXPORTER_OTLP_ENDPOINT in .env, and open Grafana at http://localhost:3000
+# (admin/admin). Import deploy/grafana/dashboard.json and pick the Prometheus datasource.
+# Ports are bound to 127.0.0.1 only.
+#
+# Stop everything: docker compose --profile run --profile telemetry down
+
 services:
   valkey:
     image: valkey/valkey:9.2.2-alpine
@@ -9,6 +36,26 @@ services:
     environment:
       REDIS_TEST_URL: redis://valkey:6379/0
     depends_on: [valkey]
+  gateway:
+    profiles: ["run"]
+    image: golang:1.27.5
+    working_dir: /src
+    command: ["go", "run", "./cmd/gateway"]
+    volumes: [".:/src", "gomod:/go/pkg/mod", "gocache:/root/.cache/go-build"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ENVIRONMENT: development
+      GATEWAY_CONFIG: configs/development.json
+      REDIS_URL: redis://valkey:6379/1
+    ports: ["127.0.0.1:8080:8080"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on: [valkey]
+  lgtm:
+    profiles: ["telemetry"]
+    image: grafana/otel-lgtm:0.43.0
+    ports: ["127.0.0.1:3000:3000", "127.0.0.1:4318:4318"]
 volumes:
   gomod: {}
   gocache: {}
