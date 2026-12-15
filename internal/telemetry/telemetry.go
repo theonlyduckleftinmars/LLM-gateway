@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -129,7 +130,9 @@ func (t *Telemetry) Attempt(ctx context.Context, r AttemptRecord) {
 	target := attribute.String("target", r.Target)
 	t.attempts.Add(ctx, 1, metric.WithAttributes(
 		attribute.String("feature", r.Feature), target, attribute.String("result", r.Result)))
-	t.duration.Record(ctx, r.Seconds, metric.WithAttributes(target))
+	if !strings.HasPrefix(r.Result, "skipped_") { // a skip made no call, so it has no latency
+		t.duration.Record(ctx, r.Seconds, metric.WithAttributes(target))
+	}
 	if r.TokensIn > 0 {
 		t.tokens.Add(ctx, int64(r.TokensIn), metric.WithAttributes(target, attribute.String("direction", "in")))
 	}

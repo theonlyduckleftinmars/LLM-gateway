@@ -12,8 +12,17 @@
 #   3. docker compose --profile run up -d
 #      curl -s localhost:8080/healthz              (200 once Valkey answers)
 #
+# One real Haiku call (the owner only, never in CI; it spends real money):
+#   override GATEWAY_CONFIG=configs/production.json for the gateway service and set
+#   ANTHROPIC_API_KEY in .env, then run scripts/smoke.sh as below.
+#
+# Production Valkey: run it with AOF on a persistent volume (--appendonly yes) and
+# --maxmemory-policy noeviction. Daily budgets live in Valkey, so a non-persistent restart resets them.
+# (The valkey service below is for local use only: no persistence.)
+#
 # With Ollama (the only target in configs/development.json): run Ollama on the host and
-# `ollama pull llama3.2:3b` yourself, then GATEWAY_TOKEN=<token> scripts/smoke.sh
+# `ollama pull llama3.2:3b` yourself, then
+# GATEWAY_TOKEN=$(sed -n 's/^GATEWAY_TOKEN=//p' .env) scripts/smoke.sh
 # (expects 200, 200, 204, then cached: true).
 # Without Ollama the gateway still starts and /healthz answers, but a complete call
 # fails with 503 all_failed. That is expected.

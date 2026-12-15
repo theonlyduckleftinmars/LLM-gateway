@@ -232,7 +232,7 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Today's spend (UTC day) against cap",
+      "title": "Spend, last 24 h (rolling)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -252,6 +252,15 @@
           },
           "expr": "sum by (feature) (increase(gateway_cost_usd_total[1d]))",
           "legendFormat": "{{feature}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (target) (increase(gateway_cost_usd_total[1d]))",
+          "legendFormat": "{{target}}"
         }
       ],
       "fieldConfig": {

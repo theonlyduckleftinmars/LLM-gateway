@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/theonlyduckleftinmars/LLM-gateway/internal/config"
@@ -15,11 +14,12 @@ import (
 // cacheTarget is the Target of an attempt answered from the cache.
 const cacheTarget = config.ReservedID
 
-// CacheKey is the hex sha256 of feature, the feature's target models joined by ",", system,
-// user and decimal max_tokens, each written as "<len>:<bytes>" so fields cannot run together.
+// CacheKey is the hex sha256 of feature, the model count, each target model, system, user and
+// decimal max_tokens, each written as "<len>:<bytes>" so fields cannot run together.
 func CacheKey(feature string, models []string, system, user string, maxTokens int) string {
 	h := sha256.New()
-	for _, f := range []string{feature, strings.Join(models, ","), system, user, strconv.Itoa(maxTokens)} {
+	fields := append([]string{feature, strconv.Itoa(len(models))}, models...)
+	for _, f := range append(fields, system, user, strconv.Itoa(maxTokens)) {
 		h.Write([]byte(strconv.Itoa(len(f)) + ":" + f))
 	}
 	return hex.EncodeToString(h.Sum(nil))
@@ -67,7 +67,7 @@ func (g *Gateway) applyCache(ctx context.Context, f config.Feature, at store.Att
 	switch {
 	case at.CacheKey == "":
 		return nil
-	case !at.Cached && verdict == "ok":
+	case !at.Cached && verdict == "ok" && f.CacheDays > 0:
 		return g.st.CachePut(ctx, at.CacheKey, at.Text, time.Duration(f.CacheDays)*24*time.Hour)
 	case at.Cached && verdict != "ok":
 		return g.st.CacheDelete(ctx, at.CacheKey)

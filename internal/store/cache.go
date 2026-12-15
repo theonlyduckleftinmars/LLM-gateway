@@ -17,7 +17,11 @@ func (s *Store) CacheGet(ctx context.Context, key string) (string, bool, error) 
 	return v, err == nil, err
 }
 
+// CachePut stores text for ttl; a ttl at or below zero is refused so no entry is ever immortal.
 func (s *Store) CachePut(ctx context.Context, key, text string, ttl time.Duration) error {
+	if ttl <= 0 {
+		return errors.New("store: cache ttl must be above zero")
+	}
 	return s.rdb.Set(ctx, s.prefix+"cache:"+key, text, ttl).Err()
 }
 

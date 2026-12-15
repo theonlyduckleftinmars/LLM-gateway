@@ -39,6 +39,8 @@ jobs:
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: test
         run: go test -race -coverprofile=cover.out ./internal/... ./cmd/...
+      - name: docker build
+        run: docker build .
       - name: coverage gate
         run: |
           total=$(go tool cover -func=cover.out | awk '/^total:/ {sub("%","",$3); print $3}')

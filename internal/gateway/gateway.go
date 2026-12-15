@@ -79,7 +79,7 @@ func (g *Gateway) Complete(ctx context.Context, a Ask) (Answer, error) {
 	ctx, span := g.tel.Tracer.Start(ctx, "gateway.complete")
 	ans, err := g.run(ctx, a)
 	outcome := outcomeOf(ans, err)
-	span.SetAttributes(attribute.String("feature", a.Feature), attribute.String("outcome", outcome))
+	span.SetAttributes(attribute.String("feature", a.Feature), attribute.String("outcome", outcome), attribute.Bool("cached", ans.Cached))
 	span.End()
 	g.tel.Request(ctx, a.Feature, outcome)
 	return ans, err
@@ -214,6 +214,7 @@ func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target, key stri
 func (g *Gateway) settle(ctx context.Context, a Ask, tg config.Target, c callResult) error {
 	if c.cost > 0 {
 		if err := g.st.Charge(ctx, c.cost, store.TargetScope(tg.ID), store.FeatureScope(a.Feature)); err != nil {
+			slog.Warn("charge_failed", "target", tg.ID, "micros", c.cost)
 			return err
 		}
 	}
@@ -265,12 +266,13 @@ func (g *Gateway) call(ctx context.Context, ad provider.Adapter, a Ask, tg confi
 	}
 	span.SetAttributes(attribute.String("target", tg.ID), attribute.String("provider", tg.Adapter),
 		attribute.String("model", tg.Model), attribute.String("result", c.result), attribute.Int("status", status),
-		attribute.Int("tokens", c.tokensIn+c.tokensOut), attribute.Int64("cost", c.cost))
+		attribute.Int("tokens_in", c.tokensIn), attribute.Int("tokens_out", c.tokensOut), attribute.Int64("cost", c.cost))
 	span.End()
 	return c
 }
 
-func estimate(a Ask) (in, out int) { return (len(a.System)+len(a.User))/3 + 1, a.MaxTokens }
+// estimate is deliberately high: Haiku 5.5's tokenizer averages about 2.5 bytes per token.
+func estimate(a Ask) (in, out int) { return (len(a.System)+len(a.User))/2 + 1, a.MaxTokens }
 
 func newID() (string, error) {
 	b := make([]byte, 16)
