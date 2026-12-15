@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -188,6 +189,8 @@ func (t Target) validate(env Env, getenv func(string) string) error {
 	switch {
 	case t.Model == "" || len(t.Model) > 128:
 		return errors.New(p + "model must be 1 to 128 bytes")
+	case !env.Development() && (t.USDPerMTokIn == 0 || t.USDPerMTokOut == 0):
+		return errors.New(p + "prices must be above 0 outside development")
 	case !(t.USDPerMTokIn >= 0) || !(t.USDPerMTokOut >= 0) ||
 		t.USDPerMTokIn > maxUSDPerMTok || t.USDPerMTokOut > maxUSDPerMTok:
 		return errors.New(p + "prices must be 0 to 1000 per million tokens")
@@ -217,10 +220,28 @@ func validBaseURL(raw string, dev bool) error {
 		return errors.New("base_url is not a valid URL")
 	case u.User != nil || strings.ContainsAny(raw, "?#"):
 		return errors.New("base_url must not have userinfo, query or fragment")
-	case u.Scheme == "https" || (dev && u.Scheme == "http"):
+	case dev && (u.Scheme == "https" || u.Scheme == "http"):
 		return nil
+	case u.Scheme == "https":
+		return publicHost(u.Hostname())
 	}
 	return errors.New("base_url must be https")
+}
+
+// publicHost refuses localhost names and loopback, unspecified, private or link-local literal IPs.
+func publicHost(h string) error {
+	h = strings.TrimSuffix(strings.ToLower(h), ".")
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return errors.New("base_url must not be localhost outside development")
+	}
+	if a, err := netip.ParseAddr(h); err == nil {
+		a = a.Unmap()
+		if a.IsLoopback() || a.IsUnspecified() || a.IsPrivate() || a.IsLinkLocalUnicast() ||
+			a.IsLinkLocalMulticast() || a.IsMulticast() {
+			return errors.New("base_url must not be a local or private address outside development")
+		}
+	}
+	return nil
 }
 
 func validKey(what, v string) error {

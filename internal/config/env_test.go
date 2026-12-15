@@ -68,3 +68,12 @@ func TestLoadEnvRejects(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadEnvRedisErrorHidesPassword(t *testing.T) {
+	m := validEnv()
+	m["REDIS_URL"] = "redis://user:hunter2-secret@host:notaport/0"
+	_, err := LoadEnv(envMap(m))
+	if err == nil || strings.Contains(err.Error(), "hunter2-secret") {
+		t.Fatalf("want error without password, got %v", err)
+	}
+}

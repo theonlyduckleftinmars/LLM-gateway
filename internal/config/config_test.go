@@ -145,6 +145,19 @@ func TestLoadRejects(t *testing.T) {
 		{"target usd over ceiling", func(m raw) { targ(m)["usd_per_day"] = 100.01 }, prodEnv, nil},
 		{"price in over ceiling", func(m raw) { targ(m)["usd_per_mtok_in"] = 1000.01 }, prodEnv, nil},
 		{"price out over ceiling", func(m raw) { targ(m)["usd_per_mtok_out"] = 1000.01 }, prodEnv, nil},
+		{"url loopback", func(m raw) { targ(m)["base_url"] = "https://127.0.0.1" }, prodEnv, nil},
+		{"url localhost", func(m raw) { targ(m)["base_url"] = "https://localhost" }, prodEnv, nil},
+		{"url sub localhost", func(m raw) { targ(m)["base_url"] = "https://api.localhost" }, prodEnv, nil},
+		{"url localhost dot", func(m raw) { targ(m)["base_url"] = "https://LOCALHOST." }, prodEnv, nil},
+		{"url private", func(m raw) { targ(m)["base_url"] = "https://10.0.0.5" }, prodEnv, nil},
+		{"url loopback v6", func(m raw) { targ(m)["base_url"] = "https://[::1]" }, prodEnv, nil},
+		{"url link local", func(m raw) { targ(m)["base_url"] = "https://169.254.1.1" }, prodEnv, nil},
+		{"url unspecified", func(m raw) { targ(m)["base_url"] = "https://0.0.0.0" }, prodEnv, nil},
+		{"url mapped loopback", func(m raw) { targ(m)["base_url"] = "https://[::ffff:127.0.0.1]" }, prodEnv, nil},
+		{"url multicast", func(m raw) { targ(m)["base_url"] = "https://224.0.0.1" }, prodEnv, nil},
+		{"url empty host", func(m raw) { targ(m)["base_url"] = "https:///x" }, prodEnv, nil},
+		{"price in zero in prod", func(m raw) { targ(m)["usd_per_mtok_in"] = 0 }, prodEnv, nil},
+		{"price out zero in prod", func(m raw) { targ(m)["usd_per_mtok_out"] = 0 }, prodEnv, nil},
 		{"key_env empty in prod", func(m raw) { targ(m)["key_env"] = "" }, prodEnv, nil},
 		{"key_env empty anthropic dev", func(m raw) { targ(m)["key_env"] = "" }, devEnv, nil},
 		{"key missing", func(m raw) {}, prodEnv, map[string]string{}},
@@ -204,6 +217,13 @@ func TestLoadAcceptsCeilings(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := Load(p, prodEnv, envMap(map[string]string{"ANTHROPIC_API_KEY": secret})); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadEmptyProviderKeyCountsAsUnset(t *testing.T) {
+	_, err := Load("../../configs/development.json", devEnv, envMap(map[string]string{"ANTHROPIC_API_KEY": ""}))
+	if err != nil {
 		t.Fatal(err)
 	}
 }

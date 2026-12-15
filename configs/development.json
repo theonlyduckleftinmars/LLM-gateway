@@ -19,7 +19,7 @@
       "usd_per_mtok_out": 0,
       "usd_per_day": 1.0,
       "per_minute": 600,
-      "timeout_ms": 30000
+      "timeout_ms": 9000
     }
   }
 }
