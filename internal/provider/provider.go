@@ -74,3 +74,12 @@ func finish(text string, in, out int, usage, truncated, refused bool) (Result, e
 	}
 	return res, nil
 }
+
+// checkedUsage distrusts provider counts: they drive charging, so an input count of 0 or less
+// or a negative output count means "unknown" and the caller falls back to the estimate.
+func checkedUsage(in, out int) (int, int, bool) {
+	if in <= 0 || out < 0 {
+		return 0, 0, false
+	}
+	return in, out, true
+}

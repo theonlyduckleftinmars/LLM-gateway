@@ -68,7 +68,7 @@ func TestRedirectNotFollowed(t *testing.T) {
 func TestBadBodies(t *testing.T) {
 	for _, f := range flavors {
 		bodies := map[string]string{
-			"oversize":   strings.Repeat("a", MaxResponseBytes+1),
+			"oversize":   f.ok(strings.Repeat("a", MaxResponseBytes+1-len(f.ok("")))),
 			"malformed":  "{not json",
 			"whitespace": f.ok("  \n "),
 			"nochoices":  "{}",
@@ -76,6 +76,44 @@ func TestBadBodies(t *testing.T) {
 		for _, body := range bodies {
 			_, err := call(t, f, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) }, context.Background())
 			wantCode(t, err, BadResponse, 200)
+		}
+	}
+}
+
+func TestBodyAtCapSucceeds(t *testing.T) {
+	for _, f := range flavors {
+		body := f.ok(strings.Repeat("a", MaxResponseBytes-len(f.ok(""))))
+		if len(body) != MaxResponseBytes {
+			t.Fatalf("%s: body is %d bytes", f.name, len(body))
+		}
+		res, err := call(t, f, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) }, context.Background())
+		if err != nil || len(res.Text) == 0 {
+			t.Fatalf("%s: err=%v", f.name, err)
+		}
+	}
+}
+
+func TestUntrustedUsage(t *testing.T) {
+	bodies := map[string]map[string]string{
+		"openai": {
+			"empty":    `{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}],"usage":{}}`,
+			"missing":  `{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}`,
+			"negative": `{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":-1}}`,
+			"negin":    `{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":-5,"completion_tokens":2}}`,
+		},
+		"anthropic": {
+			"empty":    `{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{}}`,
+			"missing":  `{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn"}`,
+			"negative": `{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":-1}}`,
+			"negin":    `{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":-5,"output_tokens":2}}`,
+		},
+	}
+	for _, f := range flavors {
+		for name, body := range bodies[f.name] {
+			res, err := call(t, f, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) }, context.Background())
+			if err != nil || res.UsageKnown || res.TokensIn != 0 || res.TokensOut != 0 {
+				t.Fatalf("%s/%s: res=%+v err=%v", f.name, name, res, err)
+			}
 		}
 	}
 }

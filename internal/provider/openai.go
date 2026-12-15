@@ -55,10 +55,10 @@ func (a *openAI) Call(ctx context.Context, r Request) (Result, error) {
 	if json.Unmarshal(raw, &resp) != nil || len(resp.Choices) == 0 {
 		return Result{}, &Error{BadResponse, 200}
 	}
-	in, out := 0, 0
+	in, out, known := 0, 0, false
 	if u := resp.Usage; u != nil {
-		in, out = u.PromptTokens, u.CompletionTokens
+		in, out, known = checkedUsage(u.PromptTokens, u.CompletionTokens)
 	}
 	ch := resp.Choices[0]
-	return finish(ch.Message.Content, in, out, resp.Usage != nil, ch.FinishReason == "length", false)
+	return finish(ch.Message.Content, in, out, known, ch.FinishReason == "length", false)
 }

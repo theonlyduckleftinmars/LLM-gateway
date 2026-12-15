@@ -63,10 +63,10 @@ func (a *anthropic) Call(ctx context.Context, r Request) (Result, error) {
 			text.WriteString(b.Text)
 		}
 	}
-	in, out := 0, 0
+	in, out, known := 0, 0, false
 	if u := resp.Usage; u != nil {
-		in, out = u.InputTokens, u.OutputTokens
+		in, out, known = checkedUsage(u.InputTokens, u.OutputTokens)
 	}
 	trunc := resp.StopReason == "max_tokens" || resp.StopReason == "model_context_window_exceeded"
-	return finish(text.String(), in, out, resp.Usage != nil, trunc, resp.StopReason == "refusal")
+	return finish(text.String(), in, out, known, trunc, resp.StopReason == "refusal")
 }
