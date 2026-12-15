@@ -12,6 +12,11 @@ jobs:
       valkey:
         image: valkey/valkey:9.2.2-alpine
         ports: ["6379:6379"]
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
     env:
       REDIS_TEST_URL: redis://localhost:6379/0
     steps:
@@ -23,7 +28,9 @@ jobs:
         with:
           go-version: "1.27.5"
       - name: gofmt
-        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+        run: |
+          out=$(gofmt -l .)
+          [ -z "$out" ] || { echo "$out"; exit 1; }
       - name: go vet
         run: go vet ./...
       - name: staticcheck
@@ -36,7 +43,8 @@ jobs:
         run: |
           total=$(go tool cover -func=cover.out | awk '/^total:/ {sub("%","",$3); print $3}')
           echo "total coverage: ${total}%"
-          awk -v t="$total" 'BEGIN { exit !(t >= 80.0) }'
+          case "$total" in ''|*[!0-9.]*) echo "no numeric coverage total"; exit 1;; esac
+          awk -v t="$total" 'BEGIN { exit !(t+0 >= 80.0) }'
       - name: markdown guard
         run: test -z "$(git ls-files '*.md')" || { git ls-files '*.md'; exit 1; }
       - name: gitleaks
