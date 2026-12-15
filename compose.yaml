@@ -3,7 +3,7 @@ services:
     image: valkey/valkey:9.2.2-alpine
     command: ["valkey-server", "--maxmemory-policy", "noeviction", "--save", "", "--appendonly", "no"]
   dev:
-    image: golang:1.27.4
+    image: golang:1.27.5
     working_dir: /src
     volumes: [".:/src", "gomod:/go/pkg/mod", "gocache:/root/.cache/go-build"]
     environment:
