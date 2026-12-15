@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"time"
@@ -55,8 +56,20 @@ type Gateway struct {
 	deadline time.Duration
 }
 
-func New(cfg *config.Config, adapters map[string]provider.Adapter, st *store.Store, tel *telemetry.Telemetry, deadline time.Duration) *Gateway {
-	return &Gateway{cfg: cfg, adapters: adapters, st: st, tel: tel, deadline: deadline}
+// New fails when a dependency is nil or a feature's target has no adapter, so a
+// misconfiguration stops startup instead of failing every request.
+func New(cfg *config.Config, adapters map[string]provider.Adapter, st *store.Store, tel *telemetry.Telemetry, deadline time.Duration) (*Gateway, error) {
+	if cfg == nil || st == nil || tel == nil {
+		return nil, errors.New("gateway: config, store and telemetry are required")
+	}
+	for _, f := range cfg.Features {
+		for _, id := range f.Targets {
+			if adapters[id] == nil {
+				return nil, fmt.Errorf("gateway: target %q has no adapter", id)
+			}
+		}
+	}
+	return &Gateway{cfg: cfg, adapters: adapters, st: st, tel: tel, deadline: deadline}, nil
 }
 
 // Complete assumes Validate passed.
@@ -165,11 +178,7 @@ func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target) (Answer,
 		g.tel.Attempt(ctx, telemetry.AttemptRecord{Feature: a.Feature, Target: tg.ID, Result: reason})
 		return Answer{}, skipped, nil
 	}
-	ad, ok := g.adapters[tg.ID]
-	if !ok {
-		return Answer{}, failed, nil
-	}
-	c := g.call(ctx, ad, a, tg)
+	c := g.call(ctx, g.adapters[tg.ID], a, tg)
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
 	defer cancel()
 	if err := g.settle(wctx, a, tg, c); err != nil {

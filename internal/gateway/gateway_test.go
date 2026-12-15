@@ -92,7 +92,10 @@ func newGateway(t *testing.T, s setup) *env {
 	if s.deadline == 0 {
 		s.deadline = Deadline
 	}
-	e.Gateway = New(e.cfg, adapters, e.st, tel, s.deadline)
+	var err error
+	if e.Gateway, err = New(e.cfg, adapters, e.st, tel, s.deadline); err != nil {
+		t.Fatal(err)
+	}
 	return e
 }
 
@@ -412,4 +415,40 @@ func attrs(kvs []attribute.KeyValue) []string {
 		out = append(out, string(kv.Key), kv.Value.String())
 	}
 	return out
+}
+
+func TestNewRejectsMissingAdapter(t *testing.T) {
+	e := newGateway(t, setup{})
+	tel := newTelemetry(t, sdkmetric.NewManualReader(), tracetest.NewInMemoryExporter())
+	ad, _ := provider.New(e.cfg.Targets["a"], provider.NewClient())
+	if _, err := New(e.cfg, map[string]provider.Adapter{"a": ad}, e.st, tel, Deadline); err == nil || !strings.Contains(err.Error(), `"b"`) {
+		t.Fatalf("missing adapter: %v", err)
+	}
+	ads := map[string]provider.Adapter{"a": ad, "b": ad}
+	for name, fn := range map[string]func() (*Gateway, error){
+		"cfg": func() (*Gateway, error) { return New(nil, ads, e.st, tel, Deadline) },
+		"st":  func() (*Gateway, error) { return New(e.cfg, ads, nil, tel, Deadline) },
+		"tel": func() (*Gateway, error) { return New(e.cfg, ads, e.st, nil, Deadline) },
+	} {
+		if _, err := fn(); err == nil {
+			t.Fatalf("nil %s accepted", name)
+		}
+	}
+	if _, err := New(e.cfg, ads, e.st, tel, Deadline); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCompleteClampsReportedUsage(t *testing.T) {
+	h := func(w http.ResponseWriter, _ *http.Request) { testutil.ChatReply(w, "Hi.", 5_000_000, 7_000_000) }
+	e := newGateway(t, setup{a: h})
+	if _, err := e.Complete(context.Background(), ask()); err != nil {
+		t.Fatal(err)
+	}
+	want := e.cfg.Targets["a"].CostMicros(1_000_000, 1_000_000)
+	for _, sc := range []string{store.TargetScope("a"), store.FeatureScope("explain")} {
+		if got := e.spent(t, sc); got != want {
+			t.Fatalf("%s spend %d, want %d", sc, got, want)
+		}
+	}
 }
