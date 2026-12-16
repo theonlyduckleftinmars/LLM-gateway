@@ -22,6 +22,9 @@ const (
 	Deadline          = 10 * time.Second
 	RateLimitCooldown = 60 * time.Second
 	AuthCooldown      = 10 * time.Minute
+	DownCooldown      = 30 * time.Second
+	FailWindow        = 60 * time.Second
+	FailThreshold     = 3
 
 	writeTimeout = time.Second
 	maxTokenSane = 1_000_000 // keeps the int64 cost maths far from overflow
@@ -100,6 +103,7 @@ type step int
 const (
 	failed step = iota
 	skipped
+	skippedDown
 	answered
 )
 
@@ -116,7 +120,7 @@ func (g *Gateway) run(ctx context.Context, a Ask) (Answer, error) {
 	if spent >= f.DayCapMicros() {
 		return Answer{}, ErrBudget
 	}
-	tried, skips := 0, 0
+	tried, skips, downs := 0, 0, 0
 	for _, id := range f.Targets {
 		if slices.Contains(a.Exclude, id) {
 			continue
@@ -134,12 +138,15 @@ func (g *Gateway) run(ctx context.Context, a Ask) (Answer, error) {
 			return ans, nil
 		case skipped:
 			skips++
+		case skippedDown:
+			skips++
+			downs++
 		}
 	}
 	if ctx.Err() != nil {
 		return Answer{}, ErrDeadline
 	}
-	if tried > 0 && skips == tried {
+	if tried > 0 && skips == tried && downs == 0 {
 		return Answer{}, ErrBudget
 	}
 	return Answer{}, ErrAllFailed
@@ -159,7 +166,10 @@ func (g *Gateway) skipReason(ctx context.Context, tg config.Target) (string, err
 	if err != nil {
 		return "", err
 	}
-	if cooling {
+	if cooling == "down" {
+		return "skipped_down", nil
+	}
+	if cooling != "" {
 		return "skipped_cooldown", nil
 	}
 	spent, err := g.st.Spent(ctx, store.TargetScope(tg.ID))
@@ -183,6 +193,9 @@ func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target, key stri
 	}
 	if reason != "" {
 		g.tel.Attempt(ctx, telemetry.AttemptRecord{Feature: a.Feature, Target: tg.ID, Result: reason})
+		if reason == "skipped_down" {
+			return Answer{}, skippedDown, nil
+		}
 		return Answer{}, skipped, nil
 	}
 	c := g.call(ctx, g.adapters[tg.ID], a, tg)
@@ -219,14 +232,22 @@ func (g *Gateway) settle(ctx context.Context, a Ask, tg config.Target, c callRes
 		}
 	}
 	if c.perr == nil {
-		return nil
+		return g.st.ClearFails(ctx, tg.ID)
 	}
 	switch c.perr.Code {
 	case provider.RateLimited:
-		return g.st.Cool(ctx, tg.ID, RateLimitCooldown)
+		return g.st.Cool(ctx, tg.ID, RateLimitCooldown, "rate")
 	case provider.Auth:
 		slog.Warn("provider_auth", "target", tg.ID)
-		return g.st.Cool(ctx, tg.ID, AuthCooldown)
+		return g.st.Cool(ctx, tg.ID, AuthCooldown, "auth")
+	case provider.Timeout, provider.ServerError, provider.BadResponse:
+		n, err := g.st.Fail(ctx, tg.ID, FailWindow)
+		if err != nil {
+			return err
+		}
+		if n >= FailThreshold {
+			return g.st.Cool(ctx, tg.ID, DownCooldown, "down")
+		}
 	}
 	return nil
 }

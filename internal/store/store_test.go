@@ -95,21 +95,49 @@ func TestSpendDayRollover(t *testing.T) {
 	}
 }
 
-func TestCooling(t *testing.T) {
+func TestCoolReason(t *testing.T) {
 	s, _, _ := newStore(t, nil)
 	ctx := context.Background()
-	if c, err := s.Cooling(ctx, "a"); err != nil || c {
-		t.Fatalf("before: %v, %v", c, err)
+	if r, err := s.Cooling(ctx, "a"); err != nil || r != "" {
+		t.Fatalf("before: %q, %v", r, err)
 	}
-	if err := s.Cool(ctx, "a", 150*time.Millisecond); err != nil {
+	if err := s.Cool(ctx, "a", 150*time.Millisecond, "down"); err != nil {
 		t.Fatal(err)
 	}
-	if c, err := s.Cooling(ctx, "a"); err != nil || !c {
-		t.Fatalf("during: %v, %v", c, err)
+	if r, err := s.Cooling(ctx, "a"); err != nil || r != "down" {
+		t.Fatalf("during: %q, %v", r, err)
 	}
 	time.Sleep(200 * time.Millisecond)
-	if c, err := s.Cooling(ctx, "a"); err != nil || c {
-		t.Fatalf("after: %v, %v", c, err)
+	if r, err := s.Cooling(ctx, "a"); err != nil || r != "" {
+		t.Fatalf("after: %q, %v", r, err)
+	}
+}
+
+func TestFailCounts(t *testing.T) {
+	s, rdb, prefix := newStore(t, nil)
+	ctx := context.Background()
+	var first time.Duration
+	for want := int64(1); want <= 3; want++ {
+		n, err := s.Fail(ctx, "a", time.Minute)
+		if err != nil || n != want {
+			t.Fatalf("Fail = %d, %v; want %d", n, err, want)
+		}
+		ttl := rdb.PTTL(ctx, prefix+"fails:a").Val()
+		if ttl <= 0 || ttl > time.Minute {
+			t.Fatalf("ttl %v", ttl)
+		}
+		if want == 1 {
+			first = ttl
+			time.Sleep(50 * time.Millisecond)
+		} else if ttl >= first {
+			t.Fatalf("ttl extended: %v >= %v", ttl, first)
+		}
+	}
+	if err := s.ClearFails(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.Fail(ctx, "a", time.Minute); err != nil || n != 1 {
+		t.Fatalf("after clear: %d, %v", n, err)
 	}
 }
 
@@ -154,7 +182,9 @@ func TestStoreDown(t *testing.T) {
 	_, checks["Spent"] = s.Spent(ctx, "s")
 	checks["Charge"] = s.Charge(ctx, 1, "s")
 	_, checks["Cooling"] = s.Cooling(ctx, "a")
-	checks["Cool"] = s.Cool(ctx, "a", time.Second)
+	checks["Cool"] = s.Cool(ctx, "a", time.Second, "down")
+	_, checks["Fail"] = s.Fail(ctx, "a", time.Second)
+	checks["ClearFails"] = s.ClearFails(ctx, "a")
 	checks["SaveAttempt"] = s.SaveAttempt(ctx, "i", store.Attempt{})
 	_, _, checks["TakeAttempt"] = s.TakeAttempt(ctx, "i")
 	for name, err := range checks {
