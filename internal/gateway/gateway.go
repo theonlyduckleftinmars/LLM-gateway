@@ -241,6 +241,9 @@ func (g *Gateway) settle(ctx context.Context, a Ask, tg config.Target, c callRes
 		slog.Warn("provider_auth", "target", tg.ID)
 		return g.st.Cool(ctx, tg.ID, AuthCooldown, "auth")
 	case provider.Timeout, provider.ServerError, provider.BadResponse:
+		if c.aborted {
+			return nil
+		}
 		n, err := g.st.Fail(ctx, tg.ID, FailWindow)
 		if err != nil {
 			return err
@@ -259,6 +262,7 @@ type callResult struct {
 	tokensIn, tokensOut int
 	cost                int64
 	seconds             float64
+	aborted             bool // the request context ended during the call: not the target's fault
 }
 
 // call runs one provider call under the per-attempt timeout and works out what to charge:
@@ -269,7 +273,7 @@ func (g *Gateway) call(ctx context.Context, ad provider.Adapter, a Ask, tg confi
 	actx, span := g.tel.Tracer.Start(actx, "gateway.attempt")
 	start := time.Now()
 	res, err := ad.Call(actx, provider.Request{System: a.System, User: a.User, MaxTokens: a.MaxTokens, Temperature: a.Temperature})
-	c := callResult{text: res.Text, result: "ok", seconds: time.Since(start).Seconds()}
+	c := callResult{text: res.Text, result: "ok", seconds: time.Since(start).Seconds(), aborted: ctx.Err() != nil}
 	status := 200
 	if err != nil {
 		if !errors.As(err, &c.perr) {

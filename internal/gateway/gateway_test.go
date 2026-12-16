@@ -616,3 +616,41 @@ func TestRateCooldownStillBudget(t *testing.T) {
 		t.Fatalf("skipped_cooldown = %d", got)
 	}
 }
+
+func TestAbortedRequestsDoNotCoolTarget(t *testing.T) {
+	block := func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}
+	t.Run("caller cancels", func(t *testing.T) {
+		e := newGateway(t, setup{a: block, timeoutMS: 1000})
+		e.onlyA()
+		for i := 0; i < 3; i++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(100*time.Millisecond, cancel)
+			_, _ = e.Complete(ctx, ask())
+		}
+		if r, err := e.st.Cooling(context.Background(), "a"); err != nil || r != "" {
+			t.Fatalf("cooling=%q err=%v", r, err)
+		}
+		before := e.hitsA.Load()
+		_, _ = e.Complete(context.Background(), ask())
+		if e.hitsA.Load() != before+1 {
+			t.Fatalf("4th request did not reach the provider")
+		}
+	})
+	t.Run("gateway deadline", func(t *testing.T) {
+		e := newGateway(t, setup{a: block, timeoutMS: 5000, deadline: 100 * time.Millisecond})
+		e.onlyA()
+		for i := 0; i < 3; i++ {
+			if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrDeadline) {
+				t.Fatalf("err=%v", err)
+			}
+		}
+		if r, err := e.st.Cooling(context.Background(), "a"); err != nil || r != "" {
+			t.Fatalf("cooling=%q err=%v", r, err)
+		}
+	})
+}
