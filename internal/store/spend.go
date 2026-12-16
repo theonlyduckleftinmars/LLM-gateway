@@ -61,6 +61,7 @@ func (s *Store) Reserve(ctx context.Context, micros int64, feature string, featu
 // A zero difference is a no-op.
 func (s *Store) Settle(ctx context.Context, r Reservation, actual int64, feature, target string) error {
 	delta := actual - r.Micros
+	// shortcut: a negative delta on a key Valkey lost (flush between Reserve and Settle) leaves a negative total; accepted, needs an operator flush.
 	if delta == 0 {
 		return nil
 	}
