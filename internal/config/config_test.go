@@ -265,3 +265,13 @@ func TestCacheIDReserved(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadLoadtestConfig(t *testing.T) {
+	c, err := Load("../../configs/loadtest.json", devEnv, envMap(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Features["explain"].Targets; len(got) != 2 || got[0] != "fake_a" || got[1] != "fake_b" {
+		t.Fatalf("targets: %v", got)
+	}
+}

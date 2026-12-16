@@ -1,0 +1,51 @@
+{
+  "features": {
+    "explain": {
+      "targets": [
+        "fake_a",
+        "fake_b"
+      ],
+      "max_tokens_cap": 200,
+      "usd_per_day": 100,
+      "cache_days": 30,
+      "verdicts": [
+        "size",
+        "sentences",
+        "paragraph",
+        "characters",
+        "link",
+        "move",
+        "square",
+        "piece",
+        "owner",
+        "piece_square",
+        "number",
+        "word"
+      ]
+    }
+  },
+  "targets": {
+    "fake_a": {
+      "adapter": "openai",
+      "base_url": "http://fake-a:9000/v1",
+      "key_env": "",
+      "model": "fake",
+      "usd_per_mtok_in": 0.1,
+      "usd_per_mtok_out": 0.5,
+      "usd_per_day": 100,
+      "per_minute": 10000,
+      "timeout_ms": 2000
+    },
+    "fake_b": {
+      "adapter": "openai",
+      "base_url": "http://fake-b:9000/v1",
+      "key_env": "",
+      "model": "fake",
+      "usd_per_mtok_in": 0.1,
+      "usd_per_mtok_out": 0.5,
+      "usd_per_day": 100,
+      "per_minute": 10000,
+      "timeout_ms": 2000
+    }
+  }
+}
