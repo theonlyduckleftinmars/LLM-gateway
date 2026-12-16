@@ -1,0 +1,9 @@
+# Override used only by scripts/loadtest.sh: the gateway runs the fake-provider config and gets no
+# provider keys (it refuses a key that no target uses; the fake targets use none).
+services:
+  gateway:
+    environment:
+      GATEWAY_CONFIG: configs/loadtest.json
+      ANTHROPIC_API_KEY: ""
+      OPENAI_API_KEY: ""
+      GROQ_API_KEY: ""

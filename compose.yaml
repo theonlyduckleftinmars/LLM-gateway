@@ -58,9 +58,8 @@ services:
         required: false
     environment:
       ENVIRONMENT: development
-      GATEWAY_CONFIG: ${GATEWAY_CONFIG:-configs/development.json}
+      GATEWAY_CONFIG: configs/development.json
       REDIS_URL: redis://valkey:6379/1
-      ANTHROPIC_API_KEY:   # pass-through from the shell only; scripts/loadtest.sh sets it empty (the fake config uses no key)
     ports: ["127.0.0.1:8080:8080"]
     extra_hosts: ["host.docker.internal:host-gateway"]
     depends_on: [valkey]
@@ -78,9 +77,7 @@ services:
     working_dir: /src
     entrypoint: ["go", "run", "./cmd/loadtest"]
     volumes: [".:/src", "gomod:/go/pkg/mod", "gocache:/root/.cache/go-build"]
-    env_file:
-      - path: .env
-        required: false
+    environment: [GATEWAY_TOKEN]
   lgtm:
     profiles: ["telemetry"]
     image: grafana/otel-lgtm:0.43.0

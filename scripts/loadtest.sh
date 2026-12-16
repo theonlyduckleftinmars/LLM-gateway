@@ -20,12 +20,10 @@ case "${1:-}" in -h|--help) usage; exit 0;; esac
 cd "$(dirname "$0")/.."
 [ -f .env ] && grep -q '^GATEWAY_TOKEN=.' .env || { echo "GATEWAY_TOKEN missing in .env (run with --help)" >&2; exit 1; }
 
-dc() { docker compose --profile run --profile loadtest "$@"; }
+dc() { docker compose -f compose.yaml -f compose.loadtest.yaml --profile run --profile loadtest "$@"; }
 trap 'dc down >/dev/null 2>&1 || true' EXIT
 
-# The gateway refuses an Anthropic key that no target uses, so blank the one from .env.
-export ANTHROPIC_API_KEY=
-GATEWAY_CONFIG=configs/loadtest.json dc up -d valkey gateway fake-a fake-b
+dc up -d valkey gateway fake-a fake-b
 echo "waiting for the gateway..."
 for _ in $(seq 1 90); do
   curl -fsS -m 2 localhost:8080/healthz >/dev/null 2>&1 && break
