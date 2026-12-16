@@ -115,6 +115,7 @@ func TestLoadRejects(t *testing.T) {
 		{"feature usd zero", func(m raw) { feat(m)["usd_per_day"] = 0 }, prodEnv, nil},
 		{"cache negative", func(m raw) { feat(m)["cache_days"] = -1 }, prodEnv, nil},
 		{"cache big", func(m raw) { feat(m)["cache_days"] = 91 }, prodEnv, nil},
+		{"order fastest", func(m raw) { feat(m)["order"] = "fastest" }, prodEnv, nil},
 		{"verdict ok", func(m raw) { feat(m)["verdicts"] = []any{"ok"} }, prodEnv, nil},
 		{"verdict bad", func(m raw) { feat(m)["verdicts"] = []any{"Bad1"} }, prodEnv, nil},
 		{"verdict dup", func(m raw) { feat(m)["verdicts"] = []any{"size", "size"} }, prodEnv, nil},
@@ -273,5 +274,20 @@ func TestLoadLoadtestConfig(t *testing.T) {
 	}
 	if got := c.Features["explain"].Targets; len(got) != 2 || got[0] != "fake_a" || got[1] != "fake_b" {
 		t.Fatalf("targets: %v", got)
+	}
+}
+
+func TestLoadAcceptsOrder(t *testing.T) {
+	for _, o := range []string{"", "configured", "cost_per_ok"} {
+		m := baseConfig(t)
+		feat(m)["order"] = o
+		b, _ := json.Marshal(m)
+		p := filepath.Join(t.TempDir(), "c.json")
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p, prodEnv, envMap(map[string]string{"ANTHROPIC_API_KEY": secret})); err != nil {
+			t.Fatalf("order %q: %v", o, err)
+		}
 	}
 }

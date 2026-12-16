@@ -50,6 +50,9 @@ type Target struct {
 // Timeout is the per-attempt timeout.
 func (t Target) Timeout() time.Duration { return time.Duration(t.TimeoutMS) * time.Millisecond }
 
+// ByCostPerOK reports whether the feature orders its targets by cost per accepted answer.
+func (f Feature) ByCostPerOK() bool { return f.Order == "cost_per_ok" }
+
 // DayCapMicros is the daily cap in micro-dollars.
 func (t Target) DayCapMicros() int64 { return toMicros(t.USDPerDay) }
 
@@ -67,6 +70,7 @@ type Feature struct {
 	USDPerDay    float64  `json:"usd_per_day"`
 	CacheDays    int      `json:"cache_days"`
 	Verdicts     []string `json:"verdicts"`
+	Order        string   `json:"order"` // "", "configured" or "cost_per_ok"
 }
 
 // DayCapMicros is the daily cap in micro-dollars.
@@ -170,6 +174,9 @@ func (f Feature) validate(targets map[string]Target, used map[string]bool) error
 		return errors.New(p + "usd_per_day must be above 0 and at most 100")
 	case f.CacheDays < 0 || f.CacheDays > 90:
 		return errors.New(p + "cache_days must be 0 to 90")
+	}
+	if f.Order != "" && f.Order != "configured" && f.Order != "cost_per_ok" {
+		return errors.New(p + `order must be "configured" or "cost_per_ok"`)
 	}
 	vs := map[string]bool{}
 	for _, v := range f.Verdicts {

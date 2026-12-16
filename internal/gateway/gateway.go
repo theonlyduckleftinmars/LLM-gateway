@@ -114,7 +114,7 @@ func (g *Gateway) run(ctx context.Context, a Ask) (Answer, error) {
 		return ans, err
 	}
 	tried, skips, downs := 0, 0, 0
-	for _, id := range f.Targets {
+	for _, id := range g.order(ctx, f) {
 		if slices.Contains(a.Exclude, id) {
 			continue
 		}
@@ -143,6 +143,20 @@ func (g *Gateway) run(ctx context.Context, a Ask) (Answer, error) {
 		return Answer{}, ErrBudget
 	}
 	return Answer{}, ErrAllFailed
+}
+
+// order is the configured order, or the cost-per-ok ranking for an opted-in feature.
+// Stats are advisory: an error falls back to the configured order.
+func (g *Gateway) order(ctx context.Context, f config.Feature) []string {
+	if !f.ByCostPerOK() {
+		return f.Targets
+	}
+	stats, err := g.st.Stats(ctx, f.ID, f.Targets)
+	if err != nil {
+		slog.Warn("stats_failed", "feature", f.ID)
+		return f.Targets
+	}
+	return rank(f.Targets, stats, MinOK)
 }
 
 // storeErr maps a store error: a spent request deadline wins over store_unavailable.
@@ -246,6 +260,11 @@ func (g *Gateway) settle(ctx context.Context, a Ask, tg config.Target, r store.R
 	if err := g.st.Settle(ctx, r, c.cost, store.FeatureScope(a.Feature), store.TargetScope(tg.ID)); err != nil {
 		slog.Warn("charge_failed", "target", tg.ID, "micros", c.cost)
 		return err
+	}
+	if c.cost > 0 && g.cfg.Features[a.Feature].ByCostPerOK() {
+		if err := g.st.RecordCost(ctx, a.Feature, tg.ID, c.cost); err != nil {
+			slog.Warn("stats_failed", "feature", a.Feature, "target", tg.ID)
+		}
 	}
 	if c.perr == nil {
 		return g.st.ClearFails(ctx, tg.ID)
