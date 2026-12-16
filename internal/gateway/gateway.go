@@ -205,6 +205,8 @@ func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target, key stri
 	fs, ts := store.FeatureScope(a.Feature), store.TargetScope(tg.ID)
 	r, refused, err := g.st.Reserve(ctx, worstCase(a, tg), fs, g.cfg.Features[a.Feature].DayCapMicros(), ts, tg.DayCapMicros())
 	if err != nil {
+		// the script may have run on the server: a hold could stay until the day ends
+		slog.Warn("reserve_unknown", "target", tg.ID, "micros", worstCase(a, tg))
 		return Answer{}, failed, g.storeErr(ctx)
 	}
 	switch refused {
@@ -230,11 +232,17 @@ func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target, key stri
 	// created after the call so the write timeout does not run during a slow provider call
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
 	defer cancel()
-	if err := g.settle(wctx, a, tg, r, c); err != nil {
+	booked, serr := g.settle(wctx, a, tg, r, c)
+	if booked { // the spend is in Valkey's books, so the metric records it even if a cooldown write failed
+		g.tel.Attempt(ctx, telemetry.AttemptRecord{Feature: a.Feature, Target: tg.ID, Result: c.result,
+			Seconds: c.seconds, TokensIn: c.tokensIn, TokensOut: c.tokensOut, CostMicros: c.cost})
+	}
+	if booked {
+		defer g.recordCost(ctx, a, tg, c.cost) // after the writes above so a slow stats write cannot starve them
+	}
+	if serr != nil {
 		return Answer{}, failed, g.storeErr(ctx)
 	}
-	g.tel.Attempt(ctx, telemetry.AttemptRecord{Feature: a.Feature, Target: tg.ID, Result: c.result,
-		Seconds: c.seconds, TokensIn: c.tokensIn, TokensOut: c.tokensOut, CostMicros: c.cost})
 	if c.perr != nil {
 		return Answer{}, failed, nil
 	}
@@ -253,19 +261,32 @@ func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target, key stri
 }
 
 // settle replaces the reservation with the actual cost and sets any cooldown.
-func (g *Gateway) settle(ctx context.Context, a Ask, tg config.Target, r store.Reservation, c callResult) error {
+// booked reports whether the spend was written, even when a later cooldown write failed.
+func (g *Gateway) settle(ctx context.Context, a Ask, tg config.Target, r store.Reservation, c callResult) (booked bool, err error) {
 	if c.cost > r.Micros {
 		slog.Warn("reserve_exceeded", "target", tg.ID, "micros", c.cost)
 	}
 	if err := g.st.Settle(ctx, r, c.cost, store.FeatureScope(a.Feature), store.TargetScope(tg.ID)); err != nil {
-		slog.Warn("charge_failed", "target", tg.ID, "micros", c.cost)
-		return err
+		slog.Warn("charge_failed", "target", tg.ID, "micros", c.cost, "reserved", r.Micros)
+		return false, err
 	}
-	if c.cost > 0 && g.cfg.Features[a.Feature].ByCostPerOK() {
-		if err := g.st.RecordCost(ctx, a.Feature, tg.ID, c.cost); err != nil {
-			slog.Warn("stats_failed", "feature", a.Feature, "target", tg.ID)
-		}
+	return true, g.after(ctx, tg, c)
+}
+
+// recordCost adds the settled cost to the advisory stats under its own write budget; failure is only logged.
+func (g *Gateway) recordCost(ctx context.Context, a Ask, tg config.Target, cost int64) {
+	if cost <= 0 || !g.cfg.Features[a.Feature].ByCostPerOK() {
+		return
 	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+	defer cancel()
+	if err := g.st.RecordCost(sctx, a.Feature, tg.ID, cost); err != nil {
+		slog.Warn("stats_failed", "feature", a.Feature, "target", tg.ID)
+	}
+}
+
+// after clears or sets the target's failure state once the spend is booked.
+func (g *Gateway) after(ctx context.Context, tg config.Target, c callResult) error {
 	if c.perr == nil {
 		return g.st.ClearFails(ctx, tg.ID)
 	}

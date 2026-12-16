@@ -530,7 +530,7 @@ func TestLostChargeIsLogged(t *testing.T) {
 	}
 	out := buf.String()
 	cost := e.cfg.Targets["a"].CostMicros(10, 3)
-	for _, want := range []string{`"msg":"charge_failed"`, `"target":"a"`, fmt.Sprintf(`"micros":%d`, cost)} {
+	for _, want := range []string{`"msg":"charge_failed"`, `"target":"a"`, fmt.Sprintf(`"micros":%d`, cost), fmt.Sprintf(`"reserved":%d`, worstCase(ask(), e.cfg.Targets["a"]))} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %s in %s", want, out)
 		}
@@ -920,5 +920,81 @@ func TestStatsErrorFallsBack(t *testing.T) {
 	ans, err := e.Complete(context.Background(), ask())
 	if err != nil || ans.Target != "a" {
 		t.Fatalf("ans=%+v err=%v", ans, err)
+	}
+}
+
+// stallStats blocks the stats write until its context ends.
+func TestStalledStatsWriteDoesNotFailAnswer(t *testing.T) {
+	buf := captureLog(t)
+	e := cheaperB(t, setup{order: "cost_per_ok"})
+	e.rdb.AddHook(stallOn{match: func(a string) bool { return strings.Contains(a, "hincrby") && strings.Contains(a, "cost") }})
+	ans, err := e.Complete(context.Background(), ask())
+	if err != nil || ans.AttemptID == "" {
+		t.Fatalf("ans=%+v err=%v", ans, err)
+	}
+	if out := buf.String(); !strings.Contains(out, `"msg":"stats_failed"`) || strings.Contains(out, "injected") {
+		t.Fatalf("log = %s", out)
+	}
+}
+
+// stallOn blocks matching pipelines until the command context ends, then fails.
+type stallOn struct {
+	redis.Hook
+	match func(args string) bool
+}
+
+func (stallOn) DialHook(next redis.DialHook) redis.DialHook          { return next }
+func (stallOn) ProcessHook(next redis.ProcessHook) redis.ProcessHook { return next }
+func (s stallOn) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		for _, c := range cmds {
+			if s.match(fmt.Sprint(c.Args()...)) {
+				<-ctx.Done()
+				return errors.New("injected")
+			}
+		}
+		return next(ctx, cmds)
+	}
+}
+
+func TestClearFailsErrorStillRecordsAttempt(t *testing.T) {
+	e := newGateway(t, setup{})
+	e.rdb.AddHook(failOn{match: func(a string) bool { return strings.HasPrefix(a, "del") && strings.Contains(a, "fails:") }})
+	if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrStore) {
+		t.Fatalf("err=%v", err)
+	}
+	m := collect(t, e.reader)
+	if _, ok := m["gateway.attempts"]; !ok {
+		t.Fatal("attempt not recorded")
+	}
+	if got := attemptCount(t, e, "a", "ok"); got != 1 {
+		t.Fatalf("attempts = %d, want 1", got)
+	}
+	if _, ok := m["gateway.cost.usd"]; !ok {
+		t.Fatal("cost not recorded")
+	}
+}
+
+func TestSettleFailureRecordsNoAttempt(t *testing.T) {
+	e := newGateway(t, setup{})
+	e.rdb.AddHook(failCharges{})
+	if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrStore) {
+		t.Fatalf("err=%v", err)
+	}
+	if _, ok := collect(t, e.reader)["gateway.attempts"]; ok {
+		t.Fatal("attempt recorded though the spend was not booked")
+	}
+}
+
+func TestReserveErrorIsLogged(t *testing.T) {
+	buf := captureLog(t)
+	e := newGateway(t, setup{})
+	e.rdb.AddHook(failOn{match: func(a string) bool { return strings.HasPrefix(a, "eval") }})
+	if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrStore) {
+		t.Fatalf("err=%v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, `"msg":"reserve_unknown"`) || !strings.Contains(out, `"target":"a"`) || strings.Contains(out, "injected") {
+		t.Fatalf("log = %s", out)
 	}
 }
