@@ -19,7 +19,7 @@ awk -v t="$total" "BEGIN { exit !(t+0 >= 80.0) }" || { echo "coverage below 80.0
 '
 
 echo "== markdown guard =="
-md=$(git ls-files | grep -iE '\.(md|markdown|mdx)$' || true)
+md=$(git ls-files -z | tr '\0' '\n' | grep -iE '\.(md|markdown|mdx)$' || true)
 [ -z "$md" ] || { echo "tracked markdown files:"; echo "$md"; exit 1; }
 
 echo "== gitleaks =="

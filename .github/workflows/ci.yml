@@ -50,6 +50,6 @@ jobs:
           awk -v t="$total" 'BEGIN { exit !(t+0 >= 80.0) }'
       - name: markdown guard
         run: |
-          ! git ls-files | grep -iE '\.(md|markdown|mdx)$'
+          if git ls-files -z | tr '\0' '\n' | grep -iE '\.(md|markdown|mdx)$'; then exit 1; fi
       - name: gitleaks
         run: docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git /repo
