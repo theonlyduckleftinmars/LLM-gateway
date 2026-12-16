@@ -33,6 +33,7 @@ type setup struct {
 	perMinute int
 	deadStore bool
 	cacheDays int
+	order     string
 }
 
 type env struct {
@@ -72,7 +73,7 @@ func newGateway(t *testing.T, s setup) *env {
 	e.cfg = &config.Config{
 		Targets: map[string]config.Target{"a": mk("a", urlA), "b": mk("b", urlB)},
 		Features: map[string]config.Feature{
-			"explain": {ID: "explain", Targets: []string{"a", "b"}, MaxTokensCap: 200, USDPerDay: 1, Verdicts: []string{"move", "word"}, CacheDays: s.cacheDays},
+			"explain": {ID: "explain", Targets: []string{"a", "b"}, MaxTokensCap: 200, USDPerDay: 1, Verdicts: []string{"move", "word"}, CacheDays: s.cacheDays, Order: s.order},
 		},
 	}
 	adapters := map[string]provider.Adapter{}
@@ -820,5 +821,104 @@ func TestActualAboveReservationIsBookedAndWarned(t *testing.T) {
 	}
 	if out := buf.String(); !strings.Contains(out, `"msg":"reserve_exceeded"`) || !strings.Contains(out, fmt.Sprintf(`"micros":%d`, want)) {
 		t.Fatalf("log = %s", out)
+	}
+}
+
+func (e *env) seedStats(t *testing.T, target string, cost, ok int64) {
+	t.Helper()
+	for i := int64(0); i < ok; i++ {
+		if err := e.st.RecordOK(context.Background(), "explain", target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.st.RecordCost(context.Background(), "explain", target, cost); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *env) stat(t *testing.T, target string) store.Stat {
+	t.Helper()
+	m, err := e.st.Stats(context.Background(), "explain", []string{target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m[target]
+}
+
+func cheaperB(t *testing.T, s setup) *env {
+	e := newGateway(t, s)
+	e.seedStats(t, "a", 9000, 20)
+	e.seedStats(t, "b", 1000, 20)
+	return e
+}
+
+func TestCostPerOKOrder(t *testing.T) {
+	e := cheaperB(t, setup{order: "cost_per_ok"})
+	ans, err := e.Complete(context.Background(), ask())
+	if err != nil || ans.Target != "b" {
+		t.Fatalf("ans=%+v err=%v", ans, err)
+	}
+	if got := e.stat(t, "b").CostMicros; got <= 1000 {
+		t.Fatalf("settled cost not recorded: %d", got)
+	}
+	plain := cheaperB(t, setup{})
+	if ans, err := plain.Complete(context.Background(), ask()); err != nil || ans.Target != "a" {
+		t.Fatalf("configured: ans=%+v err=%v", ans, err)
+	}
+	if plain.stat(t, "a").CostMicros != 9000 {
+		t.Fatal("configured-order feature recorded cost")
+	}
+}
+
+func TestCostPerOKExclude(t *testing.T) {
+	e := cheaperB(t, setup{order: "cost_per_ok"})
+	a := ask()
+	a.Exclude = []string{"b"}
+	if ans, err := e.Complete(context.Background(), a); err != nil || ans.Target != "a" {
+		t.Fatalf("ans=%+v err=%v", ans, err)
+	}
+}
+
+func TestCacheKeyIgnoresOrder(t *testing.T) {
+	e := cheaperB(t, setup{order: "cost_per_ok", cacheDays: 30})
+	f := e.cfg.Features["explain"]
+	want := CacheKey("explain", []string{"m-a", "m-b"}, "sys", "usr", 100)
+	if got := e.cacheKey(f, ask()); got != want {
+		t.Fatalf("key %q want %q", got, want)
+	}
+}
+
+func TestVerdictRecordsOK(t *testing.T) {
+	ctx := context.Background()
+	e := newGateway(t, setup{order: "cost_per_ok", cacheDays: 30})
+	ans, err := e.Complete(ctx, ask())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Verdict(ctx, ans.AttemptID, "move"); err != nil || e.stat(t, "a").OK != 0 {
+		t.Fatalf("non-ok verdict: err=%v ok=%d", err, e.stat(t, "a").OK)
+	}
+	ans, _ = e.Complete(ctx, ask())
+	if err := e.Verdict(ctx, ans.AttemptID, "ok"); err != nil || e.stat(t, "a").OK != 1 {
+		t.Fatalf("ok verdict: err=%v ok=%d", err, e.stat(t, "a").OK)
+	}
+	hit := hitCached(t, e)
+	if err := e.Verdict(ctx, hit.AttemptID, "ok"); err != nil || e.stat(t, "cache").OK != 0 || e.stat(t, "a").OK != 1 {
+		t.Fatalf("cache verdict recorded: err=%v", err)
+	}
+	p := newGateway(t, setup{})
+	ans, _ = p.Complete(ctx, ask())
+	if err := p.Verdict(ctx, ans.AttemptID, "ok"); err != nil || p.stat(t, "a").OK != 0 {
+		t.Fatalf("configured feature recorded ok: err=%v", err)
+	}
+}
+
+func TestStatsErrorFallsBack(t *testing.T) {
+	e := cheaperB(t, setup{order: "cost_per_ok"})
+	day := time.Now().UTC().Format("2006-01-02")
+	e.rdb.HSet(context.Background(), e.prefix+"stats:explain:b:"+day, "cost", "not-a-number")
+	ans, err := e.Complete(context.Background(), ask())
+	if err != nil || ans.Target != "a" {
+		t.Fatalf("ans=%+v err=%v", ans, err)
 	}
 }

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"log/slog"
 	"regexp"
 )
 
@@ -30,6 +31,11 @@ func (g *Gateway) Verdict(ctx context.Context, attemptID, verdict string) error 
 	}
 	if !f.AllowsVerdict(verdict) {
 		return ErrUnknownVerdict
+	}
+	if verdict == "ok" && f.ByCostPerOK() && at.Target != cacheTarget {
+		if err := g.st.RecordOK(ctx, f.ID, at.Target); err != nil {
+			slog.Warn("stats_failed", "feature", f.ID, "target", at.Target)
+		}
 	}
 	g.tel.Verdict(ctx, f.ID, at.Target, verdict)
 	return nil
