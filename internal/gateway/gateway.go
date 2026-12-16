@@ -113,13 +113,6 @@ func (g *Gateway) run(ctx context.Context, a Ask) (Answer, error) {
 	if ans, hit, err := g.cacheHit(ctx, a, key); hit || err != nil {
 		return ans, err
 	}
-	spent, err := g.st.Spent(ctx, store.FeatureScope(f.ID))
-	if err != nil {
-		return Answer{}, g.storeErr(ctx)
-	}
-	if spent >= f.DayCapMicros() {
-		return Answer{}, ErrBudget
-	}
 	tried, skips, downs := 0, 0, 0
 	for _, id := range f.Targets {
 		if slices.Contains(a.Exclude, id) {
@@ -160,8 +153,8 @@ func (g *Gateway) storeErr(ctx context.Context) error {
 	return ErrStore
 }
 
-// skipReason checks cooldown, target budget and rate bucket, in that order.
-func (g *Gateway) skipReason(ctx context.Context, tg config.Target) (string, error) {
+// cooldownSkip reports the skip result for a cooling target, or "".
+func (g *Gateway) cooldownSkip(ctx context.Context, tg config.Target) (string, error) {
 	cooling, err := g.st.Cooling(ctx, tg.ID)
 	if err != nil {
 		return "", err
@@ -172,36 +165,55 @@ func (g *Gateway) skipReason(ctx context.Context, tg config.Target) (string, err
 	if cooling != "" {
 		return "skipped_cooldown", nil
 	}
-	spent, err := g.st.Spent(ctx, store.TargetScope(tg.ID))
-	if err != nil {
-		return "", err
-	}
-	if spent >= tg.DayCapMicros() {
-		return "skipped_budget", nil
-	}
-	ok, err := g.st.TakeToken(ctx, tg.ID, tg.PerMinute)
-	if err != nil || ok {
-		return "", err
-	}
-	return "skipped_rate", nil
+	return "", nil
+}
+
+// worstCase is the most a call can cost: one input token per byte plus message overhead, and max_tokens out.
+func worstCase(a Ask, tg config.Target) int64 {
+	return tg.CostMicros(len(a.System)+len(a.User)+64, a.MaxTokens)
 }
 
 func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target, key string) (Answer, step, error) {
-	reason, err := g.skipReason(ctx, tg)
-	if err != nil {
-		return Answer{}, failed, g.storeErr(ctx)
-	}
-	if reason != "" {
+	skip := func(reason string) (Answer, step, error) {
 		g.tel.Attempt(ctx, telemetry.AttemptRecord{Feature: a.Feature, Target: tg.ID, Result: reason})
 		if reason == "skipped_down" {
 			return Answer{}, skippedDown, nil
 		}
 		return Answer{}, skipped, nil
 	}
-	c := g.call(ctx, g.adapters[tg.ID], a, tg)
+	reason, err := g.cooldownSkip(ctx, tg)
+	if err != nil {
+		return Answer{}, failed, g.storeErr(ctx)
+	}
+	if reason != "" {
+		return skip(reason)
+	}
+	fs, ts := store.FeatureScope(a.Feature), store.TargetScope(tg.ID)
+	r, refused, err := g.st.Reserve(ctx, worstCase(a, tg), fs, g.cfg.Features[a.Feature].DayCapMicros(), ts, tg.DayCapMicros())
+	if err != nil {
+		return Answer{}, failed, g.storeErr(ctx)
+	}
+	switch refused {
+	case "feature":
+		return Answer{}, failed, ErrBudget
+	case "target":
+		return skip("skipped_budget")
+	}
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
 	defer cancel()
-	if err := g.settle(wctx, a, tg, c); err != nil {
+	ok, err := g.st.TakeToken(ctx, tg.ID, tg.PerMinute)
+	if err != nil || !ok {
+		if serr := g.st.Settle(wctx, r, 0, fs, ts); serr != nil { // refund
+			slog.Warn("refund_failed", "target", tg.ID, "micros", r.Micros)
+			err = serr
+		}
+		if err != nil {
+			return Answer{}, failed, g.storeErr(ctx)
+		}
+		return skip("skipped_rate")
+	}
+	c := g.call(ctx, g.adapters[tg.ID], a, tg)
+	if err := g.settle(wctx, a, tg, r, c); err != nil {
 		return Answer{}, failed, g.storeErr(ctx)
 	}
 	g.tel.Attempt(ctx, telemetry.AttemptRecord{Feature: a.Feature, Target: tg.ID, Result: c.result,
@@ -223,13 +235,14 @@ func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target, key stri
 	return Answer{Text: c.text, AttemptID: id, Target: tg.ID, Provider: tg.Adapter, Model: tg.Model}, answered, nil
 }
 
-// settle charges the target and feature and sets any cooldown.
-func (g *Gateway) settle(ctx context.Context, a Ask, tg config.Target, c callResult) error {
-	if c.cost > 0 {
-		if err := g.st.Charge(ctx, c.cost, store.TargetScope(tg.ID), store.FeatureScope(a.Feature)); err != nil {
-			slog.Warn("charge_failed", "target", tg.ID, "micros", c.cost)
-			return err
-		}
+// settle replaces the reservation with the actual cost and sets any cooldown.
+func (g *Gateway) settle(ctx context.Context, a Ask, tg config.Target, r store.Reservation, c callResult) error {
+	if c.cost > r.Micros {
+		slog.Warn("reserve_exceeded", "target", tg.ID, "micros", c.cost)
+	}
+	if err := g.st.Settle(ctx, r, c.cost, store.FeatureScope(a.Feature), store.TargetScope(tg.ID)); err != nil {
+		slog.Warn("charge_failed", "target", tg.ID, "micros", c.cost)
+		return err
 	}
 	if c.perr == nil {
 		return g.st.ClearFails(ctx, tg.ID)

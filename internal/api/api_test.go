@@ -184,7 +184,7 @@ func TestBodyRejects(t *testing.T) {
 func TestErrorMapping(t *testing.T) {
 	t.Run("budget", func(t *testing.T) {
 		r := newRig(t, opts{})
-		if err := r.st.Charge(context.Background(), 1_000_000, store.FeatureScope("explain")); err != nil {
+		if err := seedSpend(r.st, store.FeatureScope("explain"), 1_000_000); err != nil {
 			t.Fatal(err)
 		}
 		resp, m := r.post(t, "/v1/complete", goodBody)
@@ -294,4 +294,10 @@ func TestUnknownPathAndMethodUseEnvelope(t *testing.T) {
 	if !strings.Contains(buf.String(), `"code":"not_found"`) || !strings.Contains(buf.String(), `"code":"method_not_allowed"`) {
 		t.Fatalf("no request log lines: %s", buf.String())
 	}
+}
+
+// seedSpend puts micros on a scope's spend key, under a large cap.
+func seedSpend(st *store.Store, scope string, micros int64) error {
+	_, _, err := st.Reserve(context.Background(), micros, scope, 1<<40, "seed", 1<<40)
+	return err
 }

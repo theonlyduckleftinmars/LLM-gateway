@@ -231,9 +231,14 @@ func TestCompleteExclude(t *testing.T) {
 	}
 }
 
+func (e *env) fillErr(scope string, micros int64) error {
+	_, _, err := e.st.Reserve(context.Background(), micros, scope, 1<<40, "seed", 1<<40)
+	return err
+}
+
 func (e *env) fill(t *testing.T, scope string, micros int64) {
 	t.Helper()
-	if err := e.st.Charge(context.Background(), micros, scope); err != nil {
+	if err := e.fillErr(scope, micros); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -495,8 +500,10 @@ func (failCharges) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 }
 func (failCharges) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []redis.Cmder) error {
-		if len(cmds) > 0 && cmds[0].Name() == "incrby" {
-			return errors.New("injected")
+		for _, c := range cmds {
+			if c.Name() == "incrby" {
+				return errors.New("injected")
+			}
 		}
 		return next(ctx, cmds)
 	}
@@ -653,4 +660,61 @@ func TestAbortedRequestsDoNotCoolTarget(t *testing.T) {
 			t.Fatalf("cooling=%q err=%v", r, err)
 		}
 	})
+}
+
+func TestFeatureCapStopsBeforeCall(t *testing.T) {
+	e := newGateway(t, setup{})
+	wc := worstCase(ask(), e.cfg.Targets["a"])
+	e.fill(t, store.FeatureScope("explain"), e.cfg.Features["explain"].DayCapMicros()-wc+1)
+	if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrBudget) {
+		t.Fatalf("err=%v", err)
+	}
+	if e.hitsA.Load()+e.hitsB.Load() != 0 {
+		t.Fatal("provider called")
+	}
+}
+
+func TestSettleChargesActual(t *testing.T) {
+	e := newGateway(t, setup{})
+	if _, err := e.Complete(context.Background(), ask()); err != nil {
+		t.Fatal(err)
+	}
+	want := e.cfg.Targets["a"].CostMicros(10, 3)
+	for _, sc := range []string{store.TargetScope("a"), store.FeatureScope("explain")} {
+		if got := e.spent(t, sc); got != want {
+			t.Fatalf("%s = %d, want %d", sc, got, want)
+		}
+	}
+}
+
+func TestHTTPErrorRefunds(t *testing.T) {
+	e := newGateway(t, setup{a: status(500), b: status(500)})
+	_, _ = e.Complete(context.Background(), ask())
+	for _, sc := range []string{store.TargetScope("a"), store.TargetScope("b"), store.FeatureScope("explain")} {
+		if got := e.spent(t, sc); got != 0 {
+			t.Fatalf("%s = %d, want 0", sc, got)
+		}
+	}
+}
+
+func TestRateSkipRefunds(t *testing.T) {
+	e := newGateway(t, setup{perMinute: 1})
+	e.onlyA()
+	if _, err := e.Complete(context.Background(), ask()); err != nil {
+		t.Fatal(err)
+	}
+	a2 := ask()
+	a2.User = "other" // avoid any cache
+	if _, err := e.Complete(context.Background(), a2); !errors.Is(err, ErrBudget) {
+		t.Fatalf("err=%v", err)
+	}
+	if got := attemptCount(t, e, "a", "skipped_rate"); got != 1 {
+		t.Fatalf("skipped_rate = %d", got)
+	}
+	want := e.cfg.Targets["a"].CostMicros(10, 3)
+	for _, sc := range []string{store.TargetScope("a"), store.FeatureScope("explain")} {
+		if got := e.spent(t, sc); got != want {
+			t.Fatalf("%s = %d, want %d", sc, got, want)
+		}
+	}
 }
