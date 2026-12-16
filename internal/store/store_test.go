@@ -289,3 +289,20 @@ func TestSettleRefundsToReservationDay(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSettleAboveReservationAddsDifference(t *testing.T) {
+	s, _, _ := newStore(t, nil)
+	ctx := context.Background()
+	r, _, err := s.Reserve(ctx, 10, "f", 100, "t", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Settle(ctx, r, 25, "f", "t"); err != nil {
+		t.Fatal(err)
+	}
+	for _, sc := range []string{"f", "t"} {
+		if v, _ := s.Spent(ctx, sc); v != 25 {
+			t.Fatalf("%s = %d, want 25", sc, v)
+		}
+	}
+}

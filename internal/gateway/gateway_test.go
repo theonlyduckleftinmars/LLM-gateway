@@ -718,3 +718,107 @@ func TestRateSkipRefunds(t *testing.T) {
 		}
 	}
 }
+
+func TestSlowCallStillSettles(t *testing.T) {
+	slow := func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(writeTimeout + 200*time.Millisecond)
+		testutil.ChatReply(w, "Hi.", 10, 3)
+	}
+	e := newGateway(t, setup{a: slow})
+	ans, err := e.Complete(context.Background(), ask())
+	if err != nil || ans.Target != "a" {
+		t.Fatalf("ans=%+v err=%v", ans, err)
+	}
+	want := e.cfg.Targets["a"].CostMicros(10, 3)
+	for _, sc := range []string{store.TargetScope("a"), store.FeatureScope("explain")} {
+		if got := e.spent(t, sc); got != want {
+			t.Fatalf("%s = %d, want %d", sc, got, want)
+		}
+	}
+	if _, ok, err := e.st.TakeAttempt(context.Background(), ans.AttemptID); err != nil || !ok {
+		t.Fatalf("attempt saved: ok=%v err=%v", ok, err)
+	}
+}
+
+// failOn makes redis commands fail when match reports true for the command's arguments.
+type failOn struct {
+	redis.Hook
+	match func(args string) bool
+}
+
+func (failOn) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (f failOn) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, c redis.Cmder) error {
+		if f.match(fmt.Sprint(c.Args()...)) {
+			return errors.New("injected")
+		}
+		return next(ctx, c)
+	}
+}
+func (f failOn) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		for _, c := range cmds {
+			if f.match(fmt.Sprint(c.Args()...)) {
+				return errors.New("injected")
+			}
+		}
+		return next(ctx, cmds)
+	}
+}
+
+func captureLog(t *testing.T) *syncBuf {
+	buf := &syncBuf{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
+
+func TestRateTokenStoreErrorRefunds(t *testing.T) {
+	e := newGateway(t, setup{})
+	e.rdb.AddHook(failOn{match: func(a string) bool { return strings.Contains(a, "bucket:") }})
+	if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrStore) {
+		t.Fatalf("err=%v", err)
+	}
+	for _, sc := range []string{store.TargetScope("a"), store.FeatureScope("explain")} {
+		if got := e.spent(t, sc); got != 0 {
+			t.Fatalf("%s = %d, reservation leaked", sc, got)
+		}
+	}
+	if e.hitsA.Load() != 0 {
+		t.Fatal("provider called")
+	}
+}
+
+func TestRefundFailureIsLogged(t *testing.T) {
+	buf := captureLog(t)
+	e := newGateway(t, setup{})
+	e.rdb.AddHook(failOn{match: func(a string) bool { return strings.Contains(a, "bucket:") || strings.Contains(a, "incrby") }})
+	if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrStore) {
+		t.Fatalf("err=%v", err)
+	}
+	if out := buf.String(); !strings.Contains(out, `"msg":"refund_failed"`) || !strings.Contains(out, `"target":"a"`) || strings.Contains(out, "injected") {
+		t.Fatalf("log = %s", out)
+	}
+}
+
+func TestActualAboveReservationIsBookedAndWarned(t *testing.T) {
+	buf := captureLog(t)
+	big := func(w http.ResponseWriter, _ *http.Request) { testutil.ChatReply(w, "Hi.", 100000, 3) }
+	e := newGateway(t, setup{a: big})
+	if _, err := e.Complete(context.Background(), ask()); err != nil {
+		t.Fatal(err)
+	}
+	want := e.cfg.Targets["a"].CostMicros(100000, 3)
+	if want <= worstCase(ask(), e.cfg.Targets["a"]) {
+		t.Fatal("test setup: actual must exceed the reservation")
+	}
+	for _, sc := range []string{store.TargetScope("a"), store.FeatureScope("explain")} {
+		if got := e.spent(t, sc); got != want {
+			t.Fatalf("%s = %d, want %d", sc, got, want)
+		}
+	}
+	if out := buf.String(); !strings.Contains(out, `"msg":"reserve_exceeded"`) || !strings.Contains(out, fmt.Sprintf(`"micros":%d`, want)) {
+		t.Fatalf("log = %s", out)
+	}
+}

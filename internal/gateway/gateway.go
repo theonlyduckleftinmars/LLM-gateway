@@ -199,11 +199,11 @@ func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target, key stri
 	case "target":
 		return skip("skipped_budget")
 	}
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
-	defer cancel()
 	ok, err := g.st.TakeToken(ctx, tg.ID, tg.PerMinute)
 	if err != nil || !ok {
-		if serr := g.st.Settle(wctx, r, 0, fs, ts); serr != nil { // refund
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+		defer rcancel()
+		if serr := g.st.Settle(rctx, r, 0, fs, ts); serr != nil { // refund
 			slog.Warn("refund_failed", "target", tg.ID, "micros", r.Micros)
 			err = serr
 		}
@@ -213,6 +213,9 @@ func (g *Gateway) attempt(ctx context.Context, a Ask, tg config.Target, key stri
 		return skip("skipped_rate")
 	}
 	c := g.call(ctx, g.adapters[tg.ID], a, tg)
+	// created after the call so the write timeout does not run during a slow provider call
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+	defer cancel()
 	if err := g.settle(wctx, a, tg, r, c); err != nil {
 		return Answer{}, failed, g.storeErr(ctx)
 	}
