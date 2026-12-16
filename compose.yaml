@@ -36,10 +36,10 @@
 
 services:
   valkey:
-    image: valkey/valkey:9.2.2-alpine
+    image: valkey/valkey:9.2.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
     command: ["valkey-server", "--maxmemory-policy", "noeviction", "--save", "", "--appendonly", "no"]
   dev:
-    image: golang:1.27.5
+    image: golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
     working_dir: /src
     volumes: [".:/src", "gomod:/go/pkg/mod", "gocache:/root/.cache/go-build"]
     environment:
@@ -47,7 +47,7 @@ services:
     depends_on: [valkey]
   gateway:
     profiles: ["run"]
-    image: golang:1.27.5
+    image: golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
     working_dir: /src
     command: ["go", "run", "./cmd/gateway"]
     volumes: [".:/src", "gomod:/go/pkg/mod", "gocache:/root/.cache/go-build"]
