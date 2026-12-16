@@ -166,8 +166,8 @@ func TestCompleteFailsOver(t *testing.T) {
 				t.Fatalf("ans=%+v err=%v", ans, err)
 			}
 			cooling, err := e.st.Cooling(context.Background(), "a")
-			if err != nil || cooling != (c.cool > 0) {
-				t.Fatalf("cooling=%v err=%v", cooling, err)
+			if err != nil || (cooling != "") != (c.cool > 0) {
+				t.Fatalf("cooling=%q err=%v", cooling, err)
 			}
 			if c.cool > 0 {
 				ttl := e.rdb.PTTL(context.Background(), e.prefix+"cool:a").Val()
@@ -275,7 +275,7 @@ func TestCompleteRateBucketEmpty(t *testing.T) {
 
 func TestCompleteCoolingTargetSkipped(t *testing.T) {
 	e := newGateway(t, setup{})
-	if err := e.st.Cool(context.Background(), "a", time.Minute); err != nil {
+	if err := e.st.Cool(context.Background(), "a", time.Minute, "rate"); err != nil {
 		t.Fatal(err)
 	}
 	ans, err := e.Complete(context.Background(), ask())
@@ -470,7 +470,7 @@ func TestCompleteClampsReportedUsage(t *testing.T) {
 
 func TestSkippedAttemptRecordsNoLatency(t *testing.T) {
 	e := newGateway(t, setup{})
-	if err := e.st.Cool(context.Background(), "a", time.Minute); err != nil {
+	if err := e.st.Cool(context.Background(), "a", time.Minute, "rate"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.Complete(context.Background(), ask()); err != nil {
@@ -530,4 +530,127 @@ func TestLostChargeIsLogged(t *testing.T) {
 	if strings.Contains(out, "injected") {
 		t.Fatalf("error text logged: %s", out)
 	}
+}
+
+func status(c int) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(c) }
+}
+
+// onlyA makes target a the feature's sole target.
+func (e *env) onlyA() {
+	e.cfg.Features["explain"] = config.Feature{ID: "explain", Targets: []string{"a"}, MaxTokensCap: 200, USDPerDay: 1, Verdicts: []string{"move", "word"}}
+}
+
+func TestDownAfterThreeFailures(t *testing.T) {
+	e := newGateway(t, setup{a: status(500)})
+	e.onlyA()
+	for i := 1; i <= 4; i++ {
+		if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrAllFailed) {
+			t.Fatalf("request %d: err=%v", i, err)
+		}
+	}
+	if got := e.hitsA.Load(); got != 3 {
+		t.Fatalf("provider hits = %d, want 3", got)
+	}
+	if got := attemptCount(t, e, "a", "skipped_down"); got != 1 {
+		t.Fatalf("skipped_down = %d", got)
+	}
+}
+
+func TestSuccessClearsFails(t *testing.T) {
+	var n atomic.Int32
+	e := newGateway(t, setup{a: func(w http.ResponseWriter, r *http.Request) {
+		if n.Add(1) == 3 {
+			testutil.ChatReply(w, "Hi.", 10, 3)
+			return
+		}
+		w.WriteHeader(500)
+	}})
+	e.onlyA()
+	for i := 1; i <= 6; i++ {
+		_, _ = e.Complete(context.Background(), ask())
+	}
+	if got := e.hitsA.Load(); got != 6 {
+		t.Fatalf("provider hits = %d, want 6", got)
+	}
+}
+
+func TestFailureCodes(t *testing.T) {
+	cases := []struct {
+		name string
+		h    http.HandlerFunc
+		ms   int
+		down bool
+	}{
+		{"timeout", func(http.ResponseWriter, *http.Request) { time.Sleep(time.Second) }, 100, true},
+		{"server_error", status(500), 0, true},
+		{"bad_response", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("{not json")) }, 0, true},
+		{"client_error", status(400), 0, false},
+		{"truncated", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"cut"},"finish_reason":"length"}]}`))
+		}, 0, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newGateway(t, setup{a: c.h, timeoutMS: c.ms})
+			e.onlyA()
+			for i := 0; i < 3; i++ {
+				_, _ = e.Complete(context.Background(), ask())
+			}
+			r, err := e.st.Cooling(context.Background(), "a")
+			if err != nil || (r == "down") != c.down {
+				t.Fatalf("cooling=%q err=%v, want down=%v", r, err, c.down)
+			}
+		})
+	}
+}
+
+func TestRateCooldownStillBudget(t *testing.T) {
+	e := newGateway(t, setup{a: status(429)})
+	e.onlyA()
+	_, _ = e.Complete(context.Background(), ask())
+	if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrBudget) {
+		t.Fatalf("err=%v", err)
+	}
+	if got := attemptCount(t, e, "a", "skipped_cooldown"); got != 1 {
+		t.Fatalf("skipped_cooldown = %d", got)
+	}
+}
+
+func TestAbortedRequestsDoNotCoolTarget(t *testing.T) {
+	block := func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}
+	t.Run("caller cancels", func(t *testing.T) {
+		e := newGateway(t, setup{a: block, timeoutMS: 1000})
+		e.onlyA()
+		for i := 0; i < 3; i++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(100*time.Millisecond, cancel)
+			_, _ = e.Complete(ctx, ask())
+		}
+		if r, err := e.st.Cooling(context.Background(), "a"); err != nil || r != "" {
+			t.Fatalf("cooling=%q err=%v", r, err)
+		}
+		before := e.hitsA.Load()
+		_, _ = e.Complete(context.Background(), ask())
+		if e.hitsA.Load() != before+1 {
+			t.Fatalf("4th request did not reach the provider")
+		}
+	})
+	t.Run("gateway deadline", func(t *testing.T) {
+		e := newGateway(t, setup{a: block, timeoutMS: 5000, deadline: 100 * time.Millisecond})
+		e.onlyA()
+		for i := 0; i < 3; i++ {
+			if _, err := e.Complete(context.Background(), ask()); !errors.Is(err, ErrDeadline) {
+				t.Fatalf("err=%v", err)
+			}
+		}
+		if r, err := e.st.Cooling(context.Background(), "a"); err != nil || r != "" {
+			t.Fatalf("cooling=%q err=%v", r, err)
+		}
+	})
 }

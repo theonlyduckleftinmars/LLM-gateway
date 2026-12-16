@@ -4,6 +4,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -29,11 +30,34 @@ func New(rdb *redis.Client, prefix string, now func() time.Time) *Store {
 
 func (s *Store) Ping(ctx context.Context) error { return s.rdb.Ping(ctx).Err() }
 
-func (s *Store) Cooling(ctx context.Context, target string) (bool, error) {
-	n, err := s.rdb.Exists(ctx, s.prefix+"cool:"+target).Result()
-	return n > 0, err
+// Cooling returns the cooldown reason ("rate", "auth" or "down"), or "" when not cooling.
+func (s *Store) Cooling(ctx context.Context, target string) (string, error) {
+	r, err := s.rdb.Get(ctx, s.prefix+"cool:"+target).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", nil
+	}
+	return r, err
 }
 
-func (s *Store) Cool(ctx context.Context, target string, d time.Duration) error {
-	return s.rdb.Set(ctx, s.prefix+"cool:"+target, 1, d).Err()
+func (s *Store) Cool(ctx context.Context, target string, d time.Duration, reason string) error {
+	return s.rdb.Set(ctx, s.prefix+"cool:"+target, reason, d).Err()
+}
+
+// Fail counts a failure; the window starts at the first failure and is not extended.
+func (s *Store) Fail(ctx context.Context, target string, window time.Duration) (int64, error) {
+	key := s.prefix + "fails:" + target
+	var incr *redis.IntCmd
+	_, err := s.rdb.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		incr = p.Incr(ctx, key)
+		p.ExpireNX(ctx, key, window)
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return incr.Val(), nil
+}
+
+func (s *Store) ClearFails(ctx context.Context, target string) error {
+	return s.rdb.Del(ctx, s.prefix+"fails:"+target).Err()
 }
