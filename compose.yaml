@@ -32,6 +32,8 @@
 # (admin/admin). Import deploy/grafana/dashboard.json and pick the Prometheus datasource.
 # Ports are bound to 127.0.0.1 only.
 #
+# Load test (fake providers, no real spend): scripts/loadtest.sh (see its header).
+#
 # Stop everything: docker compose --profile run --profile telemetry down
 
 services:
@@ -56,11 +58,29 @@ services:
         required: false
     environment:
       ENVIRONMENT: development
-      GATEWAY_CONFIG: configs/development.json
+      GATEWAY_CONFIG: ${GATEWAY_CONFIG:-configs/development.json}
       REDIS_URL: redis://valkey:6379/1
+      ANTHROPIC_API_KEY:   # pass-through from the shell only; scripts/loadtest.sh sets it empty (the fake config uses no key)
     ports: ["127.0.0.1:8080:8080"]
     extra_hosts: ["host.docker.internal:host-gateway"]
     depends_on: [valkey]
+  fake-a: &fake
+    profiles: ["loadtest"]
+    image: golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
+    working_dir: /src
+    command: ["go", "run", "./cmd/fakeprovider"]
+    volumes: [".:/src", "gomod:/go/pkg/mod", "gocache:/root/.cache/go-build"]
+  fake-b:
+    <<: *fake
+  loadtest:
+    profiles: ["loadtest"]
+    image: golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
+    working_dir: /src
+    entrypoint: ["go", "run", "./cmd/loadtest"]
+    volumes: [".:/src", "gomod:/go/pkg/mod", "gocache:/root/.cache/go-build"]
+    env_file:
+      - path: .env
+        required: false
   lgtm:
     profiles: ["telemetry"]
     image: grafana/otel-lgtm:0.43.0
